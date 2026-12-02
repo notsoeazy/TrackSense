@@ -246,6 +246,7 @@ class Capture:
         self.calibration_message = "Park level, engine off, align forward axes, then Calibrate."
         self.run = None
         self.pending = {}
+        self.pending_requests = {}
         self.outgoing = deque()
         self.active_section = None
         self.history = []
@@ -324,6 +325,7 @@ class Capture:
                 if token not in self.pending:
                     raise ValueError("Unexpected marker acknowledgement")
                 annotation = self.pending.pop(token)
+                request_id = self.pending_requests.pop(token, None)
                 if self.run:
                     annotation.update(device_us=tick, ack_host_utc=utc_now())
                     annotation.update(zip(GPS_FIELDS, self.gps_at(tick)))
@@ -333,6 +335,12 @@ class Capture:
                     if annotation['action'] == 'start' and self.active_section and self.active_section['encounter'] == annotation['encounter_id']:
                         self.active_section['start_device_us'] = tick
                     self.last_annotation = f"{verb} {label} at {tick/1e6:.3f} s"
+                    self.notices.append(("marker_acknowledged", {
+                        "action": annotation["action"],
+                        "label": annotation["class"],
+                        "condition": annotation["condition_id"],
+                        "request_id": request_id,
+                    }))
                     self.notices.append(("log", self.last_annotation))
             elif line and self.run:
                 self.run.event("device_message", line=line)
@@ -440,23 +448,26 @@ class Capture:
             if observation["device_us"] >= self.last[1]-GPS_MAX_AGE_S*1e6:
                 self.run.gnss(observation)
         self.pending.clear()
+        self.pending_requests.clear()
         self.history.clear()
         self.active_section = None
         self.last_annotation = "Recording; unmarked intervals remain unlabeled"
         self.notices.append(("started", str(self.run.path.resolve())))
 
-    def request_marker(self, action, encounter, condition, label, undo_of=""):
+    def request_marker(self, action, encounter, condition, label, undo_of="", request_id=None):
         token = uuid.uuid4().hex
         annotation = {"marker_id": token, "action": action, "encounter_id": encounter,
                       "condition_id": condition, "class": label, "undo_of": undo_of,
                       "requested_host_utc": utc_now()}
         self.pending[token] = annotation
+        if request_id is not None:
+            self.pending_requests[token] = request_id
         self.run.event("marker_requested", **annotation)
         self.outgoing.append(f"MARK {token}\n".encode("ascii"))
         self.notices.append(("log", f"Requested {action}: {label.replace('_', ' ') or 'last label'}; waiting for device acknowledgement"))
         return token
 
-    def annotate(self, label, condition=""):
+    def annotate(self, label, condition="", request_id=None):
         if not self.run:
             raise ValueError("Start a run before adding labels")
         if label not in {"pothole", "speed_bump", "normal", "bad_road", "end"}:
@@ -472,7 +483,7 @@ class Capture:
         if label != "end":
             encounter = uuid.uuid4().hex
             action = "start" if label in {"normal", "bad_road"} else "mark"
-            markers.append(self.request_marker(action, encounter, condition.strip(), label))
+            markers.append(self.request_marker(action, encounter, condition.strip(), label, request_id=request_id))
             if action == "start":
                 self.active_section = dict(encounter=encounter, condition=condition.strip(), label=label)
         if markers:
@@ -500,6 +511,7 @@ class Capture:
         finally:
             self.run = None
             self.pending.clear()
+            self.pending_requests.clear()
             self.outgoing.clear()
             self.active_section = None
 
@@ -585,7 +597,8 @@ class SerialWorker(threading.Thread):
         elif action == "start":
             self.model.start(details.get("name", ""), details.get("notes", ""), now)
         elif action == "annotate":
-            self.model.annotate(details["label"], details.get("condition", ""))
+            self.model.annotate(details["label"], details.get("condition", ""),
+                                request_id=details.get("request_id"))
         elif action == "undo":
             self.model.undo()
         elif action in {"stop", "disconnect"}:

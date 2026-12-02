@@ -29,6 +29,11 @@ int main() {
   assert(!configure(imu,0x68,wrong));
   // Startup info exposes nominal rates and never claims GPS configuration verified.
   assert(Serial.tx.find("\"rate_divider\":2")!=std::string::npos);
+  assert(Serial.tx.find("\"dlpf_preset\":3")!=std::string::npos);
+  assert(Serial.tx.find("\"accel_dlpf_hz\":50.4")!=std::string::npos);
+  assert(Serial.tx.find("\"gyro_dlpf_hz\":51.2")!=std::string::npos);
+  assert(Serial.tx.find("\"accel_odr_hz\":375.0")!=std::string::npos);
+  assert(Serial.tx.find("\"gyro_odr_hz\":375.0")!=std::string::npos);
   assert(Serial.tx.find("gnss_configured")==std::string::npos);
   Serial.tx.clear(); gpsSerial.rx="$GNRMC,example*00\r\n"; loop();
   assert(Serial.tx.find(",$GNRMC,example*00\n")!=std::string::npos);
@@ -104,3 +109,54 @@ int main() {
             self.assertEqual(result.returncode, 0, result.stderr)
             result = subprocess.run([str(executable)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_single_variable_dlpf_and_range_presets_auto_derive(self):
+        root = Path(__file__).parents[1]
+        sketch = (root/'firmware/TrackSenseCapture/TrackSenseCapture.ino').read_text()
+        sketch = '\n'.join(line for line in sketch.splitlines() if not line.startswith('#include'))
+        # Switch only the top-level preset variables: DLPF preset 4 (23.9 Hz) + Gyro ±4000 dps (sel 3).
+        sketch = sketch.replace('constexpr uint8_t IMU_DLPF_PRESET = 3;',
+                                'constexpr uint8_t IMU_DLPF_PRESET = 4;')
+        sketch = sketch.replace('constexpr uint8_t IMU_GYRO_RANGE_SEL = 2;',
+                                'constexpr uint8_t IMU_GYRO_RANGE_SEL = 3;')
+        harness = (root/'tests/firmware_harness.cpp').read_text()
+        checks = r'''
+int main() {
+  setup();
+  assert(sensorsReady);
+  for (TwoWire* b : {&Wire, &rightBus}) {
+    // Preset 4 + Gyro sel 3 => (4<<3)|(3<<1)|1 = 0x27; Preset 4 + Accel sel 3 => 0x27.
+    assert(b->regs[2][1]==0x27 && b->regs[2][0x14]==0x27);
+  }
+  assert(Serial.tx.find("\"dlpf_preset\":4")!=std::string::npos);
+  assert(Serial.tx.find("\"accel_dlpf_hz\":23.9")!=std::string::npos);
+  assert(Serial.tx.find("\"gyro_dlpf_hz\":23.9")!=std::string::npos);
+  assert(Serial.tx.find("\"gyro_lsb_per_dps\":8.2")!=std::string::npos);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)/'firmware_preset.cpp'
+            source.write_text(harness + '\n' + sketch + '\n' + checks)
+            executable = Path(tmp)/'firmware-preset-test'
+            result = subprocess.run(['g++', '-std=c++11', '-Wall', '-Wextra', '-Werror',
+                                     str(source), '-o', str(executable)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([str(executable)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_unsustainable_rate_dividers_rejected_at_compile_time(self):
+        root = Path(__file__).parents[1]
+        base_sketch = (root/'firmware/TrackSenseCapture/TrackSenseCapture.ino').read_text()
+        base_sketch = '\n'.join(line for line in base_sketch.splitlines() if not line.startswith('#include'))
+        harness = (root/'tests/firmware_harness.cpp').read_text()
+        for bad_div in (0, 1):
+            sketch = base_sketch.replace('constexpr uint8_t IMU_RATE_DIVIDER = 2;',
+                                         f'constexpr uint8_t IMU_RATE_DIVIDER = {bad_div};')
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp)/f'firmware_div{bad_div}.cpp'
+                source.write_text(harness + '\n' + sketch + '\nint main(){return 0;}\n')
+                executable = Path(tmp)/f'firmware-div{bad_div}-test'
+                result = subprocess.run(['g++', '-std=c++11', '-Wall', '-Wextra', '-Werror',
+                                         str(source), '-o', str(executable)], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, f'divider {bad_div} should fail static_assert')
+                self.assertIn('IMU_RATE_DIVIDER < 2', result.stderr)

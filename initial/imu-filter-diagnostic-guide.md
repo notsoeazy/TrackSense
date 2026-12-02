@@ -115,15 +115,15 @@ Once you collect the 5 run folders in `datagathering/datasets/runs/`, we will ru
 
 ## 5. What to Change in Firmware ONLY IF Switching to `23.9 Hz` (Preset `4`)
 
-Sample rate stays **`375 Hz` (`rate_divider = 2`)** — only the DLPF preset changes. In [`TrackSenseCapture.ino`](../datagathering/firmware/TrackSenseCapture/TrackSenseCapture.ino):
+Sample rate stays **`375 Hz` (`IMU_RATE_DIVIDER = 2`)** — only the DLPF preset changes. In [`TrackSenseCapture.ino`](../datagathering/firmware/TrackSenseCapture/TrackSenseCapture.ino), change **one single variable** near the top:
 
-1. **Lines 83–85 (DLPF setup):** `ICM20X_GYRO_FREQ_23_9_HZ` and `ICM20X_ACCEL_FREQ_23_9_HZ`
-2. **Lines 97–98 (Bank-2 read-back masks):** `(gyro[1] & 0x3F) == 0x25` and `(accel[4] & 0x3F) == 0x27`
-3. **Lines 125–126 (`sendInfo()` metadata):** `"accel_dlpf_hz":23.9,"gyro_dlpf_hz":23.9`
+```cpp
+constexpr uint8_t IMU_DLPF_PRESET = 4;  // 23.9 Hz accel / 23.9 Hz gyro
+```
 
-Then re-upload and re-run **Run 2** and **Run 4** (named `diag_23hz_02_...` and `diag_23hz_04_...`) to compare before/after spectra.
+All hardware register values, Bank-2 read-back verification masks (`0x25` / `0x27`), and host JSON metadata (`accel_dlpf_hz`, `gyro_dlpf_hz`, `dlpf_preset`) update automatically at compile time. Re-upload and re-run **Run 2** and **Run 4** (named `diag_23hz_02_...` and `diag_23hz_04_...`) to compare before/after spectra.
 
 ---
 
-## Deferred Task (Firmware Improvement Backlog)
-- [ ] **Single-variable DLPF config in `TrackSenseCapture.ino`:** Refactor hardcoded preset `3` (lines 83–85, 97–98, 125–126) into a single top-level `constexpr uint8_t IMU_DLPF_PRESET = 3;` that auto-derives register values, Bank-2 read-back verification masks, and `sendInfo()` JSON metadata. *(Deferred until after Python GUI revamp & initial diagnostic test.)*
+## Completed Firmware Improvements
+- [x] **Single-variable IMU config & DS-000192 register map in `TrackSenseCapture.ino`:** Refactored into 4 top-level `constexpr` presets (`IMU_ACCEL_RANGE_SEL`, `IMU_GYRO_RANGE_SEL`, `IMU_DLPF_PRESET`, `IMU_RATE_DIVIDER`) with compile-time lookup tables, auto-derived Bank-2 read-back checks, and `sendInfo()` JSON metadata. Verified with host `g++ -Wall -Wextra -Werror` tests and real `xtensa-esp32s3-elf-g++` ESP32-S3 cross-compile.

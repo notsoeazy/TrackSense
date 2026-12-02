@@ -197,6 +197,196 @@ class GUISmokeTest(unittest.TestCase):
                     self.assertIsNone(app.on_keypress(event('1', widget=app.condition_entry)))
                     self.assertEqual(sent, [])
                     self.assertEqual(app.on_keypress(event('Escape', widget=app.condition_entry)), 'break')
+
+                # Modifier keys (Ctrl/Alt) ignored; Space with no active section still consumes key without sending.
+                sent.clear()
+                self.assertIsNone(app.on_keypress(event('z', state=0x0004)))
+                self.assertIsNone(app.on_keypress(event('1', state=0x0008)))
+                app.latest = {'recording': True, 'active_section': None, 'undo_available': False}
+                self.assertEqual(app.on_keypress(event('space')), 'break')
+                self.assertEqual(app.on_keypress(event('KP_2')), 'break')
+                self.assertEqual([(a, d.get('label')) for a, d in sent], [('annotate', 'speed_bump')])
+        finally:
+            for callback in root.tk.call('after', 'info'):
+                root.after_cancel(callback)
+            root.destroy()
+
+    def test_code_review_fixes_and_edge_cases(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('No graphical display available')
+        import queue as pyqueue
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app = RecorderGUI(root, tmp)
+                root.update()
+                sent = []
+                app.send = lambda action, **details: sent.append((action, details))
+                app.latest = {'recording': True, 'active_section': None, 'undo_available': False}
+                app.refresh_state()
+
+                # 1. Disconnected / rejected send MUST preserve Defect ID and NOT flash button.
+                app.worker = None
+                app.condition.set('PH-001')
+                self.assertFalse(app.annotate('pothole'))
+                self.assertEqual(app.condition.get(), 'PH-001')
+                self.assertEqual(app.flash_timers, {})
+                self.assertEqual(str(app.label_buttons[0]['style']), 'Label.TButton')
+
+                # 2. Only ESP32 marker_acknowledged with matching request_id + revision clears ID and flashes button.
+                app.send = lambda action, **details: (sent.append((action, details)), True)[1]
+                self.assertTrue(app.annotate('pothole'))
+                req1 = sent[-1][1]['request_id']
+                self.assertEqual(sent[-1], ('annotate', {'label': 'pothole', 'condition': 'PH-001', 'request_id': req1}))
+                # Not cleared yet before ESP32 acknowledges the marker.
+                self.assertEqual(app.condition.get(), 'PH-001')
+                app.handle_event('marker_acknowledged', {'action': 'mark', 'label': 'pothole', 'condition': 'PH-001', 'request_id': req1})
+                self.assertEqual(app.condition.get(), '')
+                # Point tap flashes button; rapid re-tap replaces timer cleanly; stopping clears flashes.
+                self.assertEqual(str(app.label_buttons[0]['style']), 'ActiveLabel.TButton')
+                first_timer = app.flash_timers['pothole']
+                app.handle_event('marker_acknowledged', {'action': 'mark', 'label': 'pothole', 'condition': '', 'request_id': None})
+                self.assertNotEqual(app.flash_timers['pothole'], first_timer)
+                app.latest = {'recording': False}
+                app.refresh_state()
+                self.assertEqual(app.flash_timers, {})
+                self.assertEqual(str(app.label_buttons[0]['style']), 'Label.TButton')
+
+                # Re-entering the EXACT same ID (PH-001 -> PH-002 -> PH-001) bumps revision so an older ack cannot clear it.
+                app.latest = {'recording': True}
+                app.condition.set('PH-001')
+                self.assertTrue(app.annotate('pothole'))
+                req_old = sent[-1][1]['request_id']
+                app.condition.set('PH-002')
+                app.condition.set('PH-001')
+                app.handle_event('marker_acknowledged', {'action': 'mark', 'label': 'pothole', 'condition': 'PH-001', 'request_id': req_old})
+                self.assertEqual(app.condition.get(), 'PH-001')
+
+                # Failed / interrupted run finalization MUST preserve unsent Defect ID; complete run clears it.
+                app.condition.set('PH-RETRY')
+                summary_base = {
+                    'path': tmp, 'reason': 'USB disconnected',
+                    'unacknowledged_markers': [{'marker_id': 'x'}],
+                    'quality': {'sample_rows': 10, 'sequence_gaps': 0, 'rows_with_bus_error': 0,
+                                'sample_gps_coverage': 1.0, 'left_observed_hz': 375.0, 'right_observed_hz': 375.0},
+                }
+                with patch('tkinter.messagebox.showinfo'):
+                    app.handle_event('finished', {'status': 'failed', **summary_base})
+                    self.assertEqual(app.condition.get(), 'PH-RETRY')
+                    app.handle_event('finished', {'status': 'complete', **summary_base})
+                    self.assertEqual(app.condition.get(), '')
+
+                # Auto-clear OFF preserves Defect ID; section marker_acknowledged also preserves ID.
+                app.auto_clear_id.set(False)
+                app.condition.set('SB-002')
+                self.assertTrue(app.annotate('speed_bump'))
+                req_sb = sent[-1][1]['request_id']
+                app.handle_event('marker_acknowledged', {'action': 'mark', 'label': 'speed_bump', 'condition': 'SB-002', 'request_id': req_sb})
+                self.assertEqual(app.condition.get(), 'SB-002')
+                app.auto_clear_id.set(True)
+                app.handle_event('marker_acknowledged', {'action': 'start', 'label': 'normal', 'condition': 'SB-002', 'request_id': None})
+                self.assertEqual(app.condition.get(), 'SB-002')
+
+                # Verify Capture emits marker_acknowledged ONLY after ESP32 M,<token>,<tick>, not on request.
+                model, now = helpers.calibrated_capture(tmp)
+                model.confirm(now, attested=True)
+                model.start('Ack test', '', now)
+                model.notices.clear()
+                model.annotate('pothole', 'PH-ACK', request_id=42)
+                self.assertFalse(any(ev == 'marker_acknowledged' for ev, _ in model.notices))
+                token = next(iter(model.pending))
+                model.ingest(f'M,{token},{int((now + 0.05)*1e6)}\n'.encode(), now=now + 0.05)
+                acks = [val for ev, val in model.notices if ev == 'marker_acknowledged']
+                self.assertEqual(len(acks), 1)
+                self.assertEqual(acks[0]['request_id'], 42)
+                self.assertEqual(acks[0]['condition'], 'PH-ACK')
+                model.finish('complete', 'done')
+
+                # 2. Pop-out log window appends incrementally and handles close cleanly.
+                app.show_log()
+                root.update()
+                app.log('First diagnostic message')
+                app.log('Second diagnostic message')
+                pop_text = app.log_window_text.get('1.0', 'end')
+                self.assertIn('First diagnostic message', pop_text)
+                self.assertIn('Second diagnostic message', pop_text)
+                app.log_window.destroy()
+                app.log('After popout closed')  # Must not raise TclError.
+
+                # 3. poll() drains queued snapshots and calls update_preview once with the latest.
+                fake_worker = type('W', (), {
+                    'preview_batches': pyqueue.Queue(),
+                    'snapshots': pyqueue.Queue(),
+                    'events': pyqueue.Queue(),
+                    'is_alive': lambda self: False,
+                })()
+                fake_worker.snapshots.put({'recording': True, 'seq': 1})
+                fake_worker.snapshots.put({'recording': True, 'seq': 2})
+                fake_worker.snapshots.put({'recording': True, 'seq': 3})
+                app.worker = fake_worker
+                seen = []
+                app.update_preview = lambda state: seen.append(state['seq'])
+                app.poll()
+                self.assertEqual(seen, [3])
+                self.assertEqual(app.latest['seq'], 3)
+
+                # 4. close() while disconnected closes map_view and clears flashes before destroying root.
+                app.latest = {'recording': False}
+                app.worker = None
+                with patch.object(app.map_view, 'close') as map_close, \
+                        patch.object(root, 'destroy') as root_destroy:
+                    app.close()
+                    map_close.assert_called_once()
+                    root_destroy.assert_called_once()
+                    self.assertEqual(app.flash_timers, {})
+        finally:
+            for callback in root.tk.call('after', 'info'):
+                root.after_cancel(callback)
+            root.destroy()
+
+    def test_real_tk_space_on_focused_button_does_not_double_fire(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('No graphical display available')
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app = RecorderGUI(root, tmp)
+                root.overrideredirect(True)
+                root.geometry('980x700+50+50')
+                root.update()
+                sent = []
+                app.send = lambda action, **details: (sent.append((action, details)), True)[1]
+                app.latest = {'recording': True, 'active_section': {'label': 'normal'}, 'undo_available': True}
+                app.refresh_state()
+                root.update()
+
+                # Focus Pothole button and dispatch REAL Tk Space key events.
+                pothole_btn = app.label_buttons[0]
+                pothole_btn.focus_force()
+                root.update()
+                pothole_btn.event_generate('<KeyPress-space>')
+                pothole_btn.event_generate('<KeyRelease-space>')
+                root.update()
+                # Must ONLY trigger End Section — NEVER invoke the focused Pothole button.
+                self.assertEqual([(a, d.get('label')) for a, d in sent], [('annotate', 'end')])
+
+                # Real Tk '1' while focused on button triggers Pothole.
+                sent.clear()
+                pothole_btn.event_generate('<KeyPress-1>')
+                root.update()
+                self.assertEqual([(a, d.get('label')) for a, d in sent], [('annotate', 'pothole')])
+
+                # Real Tk '1' while focused on Defect ID types into entry instead of annotating.
+                sent.clear()
+                app.condition.set('')
+                app.condition_entry.focus_force()
+                root.update()
+                app.condition_entry.event_generate('<KeyPress-1>')
+                root.update()
+                self.assertEqual(sent, [])
+                self.assertEqual(app.condition.get(), '1')
         finally:
             for callback in root.tk.call('after', 'info'):
                 root.after_cancel(callback)

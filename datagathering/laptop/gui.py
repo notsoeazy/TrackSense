@@ -33,6 +33,10 @@ class RecorderGUI:
         self.report = None
         self.report_window = None
         self.log_window = None
+        self.flash_timers = {}
+        self.condition_revision = 0
+        self.next_annotation_req = 0
+        self.pending_id_clears = {}
         self.last_feedback = tk.StringVar(value="Ready")
         root.title('TrackSense · Research recorder')
         root.geometry(f'1180x{min(880, max(700, root.winfo_screenheight()-90))}')
@@ -57,6 +61,8 @@ class RecorderGUI:
         self.port = tk.StringVar()
         self.name = tk.StringVar(value=f'Run {next_run_number(self.output)}')
         self.notes, self.condition = tk.StringVar(), tk.StringVar()
+        self.condition.trace_add('write', self._on_condition_change)
+        self.auto_clear_id = tk.BooleanVar(value=True)
         self.attested = tk.BooleanVar()
         self.connection_text = tk.StringVar(value='Disconnected')
         self.sensor_text = tk.StringVar(value='Left IMU: waiting     Right IMU: waiting')
@@ -164,6 +170,8 @@ class RecorderGUI:
         ttk.Label(extras, text='Defect ID').pack(side='left', padx=(0, 4))
         self.condition_entry = ttk.Entry(extras, textvariable=self.condition, width=12)
         self.condition_entry.pack(side='left')
+        self.auto_clear_check = ttk.Checkbutton(extras, text='Auto-clear ID', variable=self.auto_clear_id)
+        self.auto_clear_check.pack(side='left', padx=(6, 0))
         ttk.Label(extras, textvariable=self.annotation_text, style='Muted.TLabel').pack(side='left', padx=10)
         recording = ttk.Frame(outer)
         recording.grid(row=5, column=0, sticky='ew', pady=(0, 4))
@@ -190,7 +198,10 @@ class RecorderGUI:
         self.tabs.bind('<<NotebookTabChanged>>', lambda _: self.sync_visibility())
         root.bind('<Unmap>', lambda event: self.sync_visibility() if event.widget == root else None, add='+')
         root.bind('<Map>', lambda event: self.sync_visibility() if event.widget == root else None, add='+')
-        root.bind_all('<KeyPress>', self.on_keypress, add='+')
+        self.shortcut_tag = f'TrackSenseShortcuts.{id(self)}'
+        root.bind_class(self.shortcut_tag, '<KeyPress>', self.on_keypress)
+        root.bind_class(self.shortcut_tag, '<KeyRelease-space>', self.on_space_release)
+        self._install_shortcut_tag(root)
         self.refresh_ports()
         self.refresh_state()
         self.log('Ready. Connect the ESP32; no internet is required for recording.')
@@ -230,6 +241,8 @@ class RecorderGUI:
     def send(self, action, **details):
         if self.worker and self.worker.is_alive():
             self.worker.submit(action, **details)
+            return True
+        return False
 
     def calibrate(self):
         if self.attested.get():
@@ -252,14 +265,66 @@ class RecorderGUI:
         self.status_text.set('Finishing files and waiting for marker acknowledgements…')
         self.refresh_state()
 
+    def _on_condition_change(self, *_):
+        self.condition_revision += 1
+
     def annotate(self, label):
-        self.send('annotate', label=label, condition=self.condition.get())
+        req_id = None
+        rev = self.condition_revision
+        if label in ('pothole', 'speed_bump'):
+            self.next_annotation_req += 1
+            req_id = self.next_annotation_req
+        sent = self.send('annotate', label=label, condition=self.condition.get(), request_id=req_id)
+        if sent and req_id is not None:
+            self.pending_id_clears[req_id] = rev
+        return sent
+
+    def _install_shortcut_tag(self, widget):
+        tags = widget.bindtags()
+        if self.shortcut_tag not in tags:
+            widget.bindtags((self.shortcut_tag,) + tags)
+        for child in widget.winfo_children():
+            self._install_shortcut_tag(child)
+
+    def _clear_shortcut_bindings(self):
+        self.root.unbind_class(self.shortcut_tag, '<KeyPress>')
+        self.root.unbind_class(self.shortcut_tag, '<KeyRelease-space>')
+
+    def flash_button(self, label, duration_ms=220):
+        prev = self.flash_timers.pop(label, None)
+        if prev is not None:
+            self.root.after_cancel(prev)
+        def finish():
+            self.flash_timers.pop(label, None)
+            if not self.closing:
+                self.refresh_state()
+        self.flash_timers[label] = self.root.after(duration_ms, finish)
+        self.refresh_state()
+
+    def clear_flashes(self):
+        for timer in self.flash_timers.values():
+            self.root.after_cancel(timer)
+        self.flash_timers.clear()
+
+    def _in_text_input(self):
+        focused = self.root.focus_get()
+        return focused is not None and focused.winfo_class() in TEXT_INPUT_CLASSES
+
+    def _shortcuts_active(self):
+        state = self.latest
+        return bool(state.get('recording') and not state.get('stopping') and not self.busy)
+
+    def on_space_release(self, event):
+        if event.widget.winfo_toplevel() != self.root or self._in_text_input():
+            return None
+        if self._shortcuts_active():
+            return 'break'
+        return None
 
     def on_keypress(self, event):
         if event.widget.winfo_toplevel() != self.root:
             return None
-        focused = self.root.focus_get()
-        if focused is not None and focused.winfo_class() in TEXT_INPUT_CLASSES:
+        if self._in_text_input():
             if event.keysym in ('Escape', 'Return', 'KP_Enter'):
                 self.root.focus_set()
                 return 'break'
@@ -267,9 +332,9 @@ class RecorderGUI:
         # Ignore modified shortcuts (Ctrl/Alt/Meta).
         if event.state & (0x0004 | 0x0008 | 0x0080):
             return None
-        state = self.latest
-        if not (state.get('recording') and not state.get('stopping') and not self.busy):
+        if not self._shortcuts_active():
             return None
+        state = self.latest
         keysym = event.keysym
         for _, label, keys in ANNOTATION_BUTTONS:
             if keysym in keys:
@@ -308,32 +373,35 @@ class RecorderGUI:
         self.enable(self.start_button, alive and stopped and state.get('confirmed') and
                     state.get('sensors_ready') and state.get('gps_ready'))
         self.enable(self.stop_button, labels)
+        if not labels and self.flash_timers:
+            self.clear_flashes()
         active = state.get('active_section')
         for i, button in enumerate(self.label_buttons):
             self.enable(button, labels)
-            button.configure(style='ActiveLabel.TButton' if active and
-                             active['label'] == ANNOTATION_BUTTONS[i][1]
-                             else 'Label.TButton')
+            btn_label = ANNOTATION_BUTTONS[i][1]
+            highlighted = (active and active['label'] == btn_label) or (btn_label in self.flash_timers)
+            button.configure(style='ActiveLabel.TButton' if highlighted else 'Label.TButton')
         self.enable(self.end_button, labels and state.get('active_section'))
         self.enable(self.undo_button, labels and state.get('undo_available'))
         self.enable(self.report_button, self.report is not None)
 
+    @staticmethod
+    def _append_log_widget(widget, line):
+        widget.configure(state='normal')
+        widget.insert('end', line)
+        lines = int(widget.index('end-1c').split('.')[0])
+        if lines > 500:
+            widget.delete('1.0', f'{lines-500}.0')
+        widget.see('end')
+        widget.configure(state='disabled')
+
     def log(self, message):
         stamp = datetime.datetime.now().strftime('%H:%M:%S')
-        self.log_text.configure(state='normal')
-        self.log_text.insert('end', f'{stamp}  {message}\n')
+        line = f'{stamp}  {message}\n'
         self.last_feedback.set(f'{stamp}  {message}')
-        lines = int(self.log_text.index('end-1c').split('.')[0])
-        if lines > 500:
-            self.log_text.delete('1.0', f'{lines-500}.0')
-        self.log_text.see('end')
-        self.log_text.configure(state='disabled')
+        self._append_log_widget(self.log_text, line)
         if self.log_window and self.log_window.winfo_exists():
-            self.log_window_text.configure(state='normal')
-            self.log_window_text.delete('1.0', 'end')
-            self.log_window_text.insert('end', self.log_text.get('1.0', 'end-1c'))
-            self.log_window_text.see('end')
-            self.log_window_text.configure(state='disabled')
+            self._append_log_widget(self.log_window_text, line)
 
     def show_log(self):
         if self.log_window and self.log_window.winfo_exists():
@@ -574,22 +642,31 @@ class RecorderGUI:
             self.log(f'Connected to {value}')
         elif event == 'log':
             self.log(value)
+        elif event == 'marker_acknowledged':
+            req_rev = self.pending_id_clears.pop(value.get('request_id'), None)
+            if value.get('action') == 'mark' and value.get('label') in ('pothole', 'speed_bump'):
+                if self.auto_clear_id.get() and req_rev is not None and self.condition_revision == req_rev:
+                    self.condition.set('')
+                self.flash_button(value['label'])
         elif event == 'calibration_finished':
             self.report = value
             self.log('Baseline passed; review report and confirm GPS' if value['passed'] else 'Baseline failed: '+'; '.join(value['errors']))
             self.show_report()
         elif event == 'started':
             self.busy = False
+            self.pending_id_clears.clear()
             self.status_text.set(f'Saving: {value}')
             self.log(f'Recording started: {value}')
         elif event == 'finished':
             self.busy = False
             self.latest['recording'] = False
+            self.pending_id_clears.clear()
             q = value['quality']
             self.status_text.set(f"Saved {value['status']}: {value['path']}")
             self.log(f"Saved {value['status']}: {q['sample_rows']} rows → {value['path']} · {value.get('reason', '')}")
             self.name.set(f'Run {next_run_number(self.output)}')
-            self.condition.set('')
+            if value.get('status') == 'complete':
+                self.condition.set('')
             if not self.closing:
                 messagebox.showinfo('Run saved', f"Status: {value['status']}\n"
                                     f"Rows: {q['sample_rows']:,}\nGaps: {q['sequence_gaps']}\n"
@@ -606,6 +683,7 @@ class RecorderGUI:
         elif event == 'disconnected':
             self.latest = {}
             self.busy = False
+            self.pending_id_clears.clear()
             self.preview_visible = None
             self.map_view.clear()
             self.speed_text.set('— km/h')
@@ -623,12 +701,15 @@ class RecorderGUI:
                 self.accept_preview(self.worker.preview_batches.get_nowait())
             except queue.Empty:
                 pass
+            updated = False
             try:
                 while True:
                     self.latest = self.worker.snapshots.get_nowait()
-                    self.update_preview(self.latest)
+                    updated = True
             except queue.Empty:
                 pass
+            if updated:
+                self.update_preview(self.latest)
             try:
                 while True:
                     self.handle_event(*self.worker.events.get_nowait())
@@ -636,6 +717,8 @@ class RecorderGUI:
                 pass
         self.refresh_state()
         if self.closing and not (self.worker and self.worker.is_alive()):
+            self.clear_flashes()
+            self._clear_shortcut_bindings()
             self.map_view.close()
             self.root.destroy()
             return
@@ -648,10 +731,13 @@ class RecorderGUI:
                 'Finish recording?', 'Stop, save the current run and close TrackSense?', parent=self.root):
             return
         self.closing = True
+        self.clear_flashes()
         if self.worker and self.worker.is_alive():
             self.worker.submit('disconnect')
             self.status_text.set('Saving before closing; leave the application open…')
         else:
+            self._clear_shortcut_bindings()
+            self.map_view.close()
             self.root.destroy()
 
 

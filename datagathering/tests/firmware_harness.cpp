@@ -76,18 +76,36 @@ struct TwoWire {
   int available() { return rx.size(); }
   int read() { assert(!rx.empty()); int v=rx.front(); rx.pop_front(); return v; }
 } Wire;
-constexpr int ICM20649_ACCEL_RANGE_30_G=3, ICM20649_GYRO_RANGE_2000_DPS=2;
-constexpr int ICM20X_GYRO_FREQ_51_2_HZ=3, ICM20X_ACCEL_FREQ_50_4_HZ=3;
-constexpr int ICM20X_B0_REG_BANK_SEL=0x7F, ICM20X_B2_GYRO_CONFIG_1=1;
+typedef enum {
+  ICM20649_ACCEL_RANGE_4_G = 0,
+  ICM20649_ACCEL_RANGE_8_G = 1,
+  ICM20649_ACCEL_RANGE_16_G = 2,
+  ICM20649_ACCEL_RANGE_30_G = 3,
+} icm20649_accel_range_t;
+typedef enum {
+  ICM20649_GYRO_RANGE_500_DPS = 0,
+  ICM20649_GYRO_RANGE_1000_DPS = 1,
+  ICM20649_GYRO_RANGE_2000_DPS = 2,
+  ICM20649_GYRO_RANGE_4000_DPS = 3,
+} icm20649_gyro_range_t;
+typedef enum {
+  ICM20X_ACCEL_FREQ_246_0_HZ = 1,
+  ICM20X_ACCEL_FREQ_111_4_HZ = 2,
+  ICM20X_ACCEL_FREQ_50_4_HZ = 3,
+  ICM20X_ACCEL_FREQ_23_9_HZ = 4,
+  ICM20X_ACCEL_FREQ_11_5_HZ = 5,
+  ICM20X_ACCEL_FREQ_5_7_HZ = 6,
+  ICM20X_ACCEL_FREQ_473_HZ = 7,
+} icm20x_accel_cutoff_t;
 struct Adafruit_ICM20649 {
   TwoWire* bus = nullptr;
   bool begin_I2C(uint8_t, TwoWire* b) { bus=b; return !b->failed; }
-  void setAccelRange(int r) { bus->regs[2][0x14]=(r<<1); }
-  void setGyroRange(int r) { bus->regs[2][1]=(r<<1); }
+  void setAccelRange(icm20649_accel_range_t r) { bus->regs[2][0x14]=(static_cast<int>(r)<<1); }
+  void setGyroRange(icm20649_gyro_range_t r) { bus->regs[2][1]=(static_cast<int>(r)<<1); }
   void setAccelRateDivisor(int v) { bus->regs[2][0x10]=v>>8; bus->regs[2][0x11]=v&255; }
   void setGyroRateDivisor(int v) { bus->regs[2][0]=bus->corruptDivider ? 0 : v; }
-  bool enableAccelDLPF(bool enabled, int cfg) {
-    bus->regs[2][0x14] |= (cfg<<3)|enabled; return true;
+  bool enableAccelDLPF(bool enabled, icm20x_accel_cutoff_t cfg) {
+    bus->regs[2][0x14] |= (static_cast<int>(cfg)<<3)|enabled; return true;
   }
 };
 struct Console {
