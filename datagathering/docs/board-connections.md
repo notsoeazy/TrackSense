@@ -49,8 +49,11 @@ Power the ESP32 from laptop USB for initial work. GPS VCC may use 5 V/VBUS **onl
 if the exact GNSS breakout is rated for 5 V input**. A bare receiver is different.
 Check that rating before connecting its power. UART logic must be 3.3 V compatible.
 Do not combine external 5 V and laptop USB without confirming the board's power
-isolation. The full sketch expects GNSS at 38400 baud with 5 Hz RMC output; uploading
-the ESP32 firmware does not configure the receiver.
+isolation. The firmware receives the team's saved GPS configuration at 38400 baud,
+8N1, with expected 5 Hz RMC/GGA. GPIO17 remains assigned TX but no GPS commands
+are sent; GPS TX → GPIO18 and common ground carry the required receive path.
+See [GPS configuration](gps-configuration.md). GPS power/fix acquisition still
+requires the correct supply and an antenna with a clear sky view.
 
 ## Electrical limits for the two links
 

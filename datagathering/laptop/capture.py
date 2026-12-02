@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from calibration import CALIBRATION_SECONDS, corrected_values, stationary_result
+from calibration import CALIBRATION_SECONDS, corrected_values, stationary_result, stationary_report
 from telemetry import SAMPLE_FIELDS, parse_rmc, parse_sample, utc_now
 
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[1] / "datasets" / "runs"
@@ -32,11 +32,11 @@ def file_hash(path):
 
 
 def validate_device(device):
-    if (not isinstance(device, dict) or device.get("schema") != 1 or
-            device.get("firmware") != "tracksense-capture-1"):
+    if (not isinstance(device, dict) or device.get("schema") != 2 or
+            device.get("firmware") != "tracksense-capture-2"):
         raise RuntimeError("Unsupported device protocol; upload TrackSenseCapture firmware")
     if device.get("sensors_ready") is not True:
-        raise RuntimeError("Both IMUs must initialize; check power, wiring and addresses")
+        raise RuntimeError("At least one IMU must initialize; check power, wiring and addresses")
     if not isinstance(device.get("boot_id"), str) or not device["boot_id"]:
         raise RuntimeError("Device INFO is missing its boot identifier")
     for key in ("poll_hz", "accel_lsb_per_g", "gyro_lsb_per_dps"):
@@ -68,8 +68,12 @@ class RunWriter:
         self.count = self.gaps = self.bad = self.near_rail = self.rejected = 0
         self.gps_rows = self.gps_valid_rows = self.rows_with_gps = 0
         self.first = self.last = self.first_rmc = self.last_rmc = None
+        self.side_count = [0, 0]
+        self.side_first = [None, None]
+        self.side_last = [None, None]
+        self.max_fifo_bytes = [0, 0]
         self.closed = False
-        self.manifest = {"schema": 2, "run_id": uuid.uuid4().hex,
+        self.manifest = {"schema": 3, "run_id": uuid.uuid4().hex,
                          "name": name.strip() or f"Run {number}", "notes": notes,
                          "status": "recording", "started_host_utc": utc_now(),
                          "device": copy.deepcopy(device), "calibration": copy.deepcopy(calibration),
@@ -118,9 +122,16 @@ class RunWriter:
             self.first = row
         self.last = row
         self.count += 1
-        self.bad += int(not row[4] or not row[5])
+        self.bad += int(row[4] < 0 or row[5] < 0)
+        for side in range(2):
+            self.max_fifo_bytes[side] = max(self.max_fifo_bytes[side], row[20+side])
+            if row[4+side] == 1:
+                self.side_count[side] += 1
+                if self.side_first[side] is None:
+                    self.side_first[side] = row[1+side]
+                self.side_last[side] = row[1+side]
         self.rows_with_gps += int(bool(gps[3]))
-        self.near_rail += int(any(isinstance(x, int) and abs(x) >= 32700 for x in row[8:]))
+        self.near_rail += int(any(isinstance(x, int) and abs(x) >= 32700 for x in row[8:20]))
         self.writers["recording.csv"].writerow(row + gps)
         if gps[3]:
             position = dict(zip(GPS_FIELDS, gps))
@@ -140,18 +151,26 @@ class RunWriter:
     def quality(self):
         duration = (self.last[1] - self.first[1])/1e6 if self.last else 0
         gps_duration = (self.last_rmc-self.first_rmc)/1e6 if self.gps_rows > 1 else 0
-        return {"sample_rows": self.count, "duration_s": duration,
-                "observed_poll_hz": (self.count-1)/duration if duration else None,
+        per_side = {}
+        for i, side in enumerate(("left", "right")):
+            span = ((self.side_last[i]-self.side_first[i])/1e6
+                    if self.side_count[i] > 1 else 0)
+            per_side[f"{side}_samples"] = self.side_count[i]
+            per_side[f"{side}_observed_hz"] = (self.side_count[i]-1)/span if span else None
+            per_side[f"{side}_max_fifo_bytes"] = self.max_fifo_bytes[i]
+        return {**per_side, "sample_rows": self.count, "duration_s": duration,
+                "observed_row_hz": (self.count-1)/duration if duration else None,
                 "sequence_gaps": self.gaps, "rows_with_bus_error": self.bad,
                 "near_rail_rows": self.near_rail, "rejected_records": self.rejected,
                 "gps_observations": self.gps_rows, "valid_gps_observations": self.gps_valid_rows,
                 "observed_gps_hz": (self.gps_rows-1)/gps_duration if gps_duration else None,
                 "sample_gps_coverage": self.rows_with_gps/self.count if self.count else 0,
                 "queue_drops_during_run": self.last[6]-self.first[6] if self.last else 0,
-                "missed_slots_during_run": self.last[7]-self.first[7] if self.last else 0}
+                "acquisition_faults_during_run": self.last[7]-self.first[7] if self.last else 0}
 
     def save_manifest(self):
         self.manifest["quality"] = self.quality()
+        self.manifest["last_sample_device_us"] = self.last[3] if self.last else None
         temporary = self.path / "run.json.tmp"
         with temporary.open("w", encoding="utf-8") as f:
             json.dump(self.manifest, f, indent=2, allow_nan=False)
@@ -160,9 +179,15 @@ class RunWriter:
         os.replace(temporary, self.path / "run.json")
 
     def flush(self):
-        for f in self.files.values():
-            f.flush()
-            os.fsync(f.fileno())
+        errors = []
+        for name, f in self.files.items():
+            try:
+                f.flush()
+                os.fsync(f.fileno())
+            except OSError as exc:
+                errors.append(f"{name}: {exc}")
+        if errors:
+            raise OSError("Could not flush: "+"; ".join(errors))
         self.save_manifest()
 
     def finish(self, status, reason, pending):
@@ -170,16 +195,32 @@ class RunWriter:
             return self.manifest
         self.manifest.update(status=status, reason=reason, ended_host_utc=utc_now(),
                              unacknowledged_markers=copy.deepcopy(pending))
+        errors = []
         try:
             self.event("closed", status=status, reason=reason)
+        except OSError as exc:
+            errors.append(str(exc))
+        try:
             self.flush()
+        except OSError as exc:
+            errors.append(str(exc))
         finally:
-            for f in self.files.values():
-                f.close()
+            for name, f in self.files.items():
+                try:
+                    f.close()
+                except OSError as exc:
+                    errors.append(f"{name}: {exc}")
             self.closed = True
-        self.manifest["sha256"] = {name: file_hash(self.path/name) for name in self.files}
-        self.manifest["sha256"]["raw/calibration.csv"] = file_hash(self.path / "raw/calibration.csv")
-        self.save_manifest()
+        if errors:
+            self.manifest.update(status="failed", finalization_errors=errors)
+        try:
+            self.manifest["sha256"] = {name: file_hash(self.path/name) for name in self.files}
+            self.manifest["sha256"]["raw/calibration.csv"] = file_hash(self.path/"raw/calibration.csv")
+            self.save_manifest()
+        except OSError as exc:
+            errors.append(str(exc))
+        if errors:
+            raise OSError("Run needs recovery: "+"; ".join(errors))
         return self.manifest
 
 
@@ -189,11 +230,17 @@ class Capture:
         self.output = Path(output)
         self.device = self.last = None
         self.last_sample_host = 0.
+        self.latest_sides = [None, None]
+        self.latest_side_host = [0., 0.]
         self.gps = deque(maxlen=256)
         self.gps_sequence = 0
-        self.recent = deque(maxlen=1600)
+        self.recent = deque(maxlen=3200)
         self.baseline = []
         self.calibration = None
+        self.calibration_report = None
+        self.preview_enabled = False
+        self.preview_rows = deque(maxlen=1024)
+        self.preview_epoch = 0
         self.calibrating = False
         self.confirmed = False
         self.calibration_message = "Park level, engine off, align forward axes, then Calibrate."
@@ -224,7 +271,15 @@ class Capture:
                     raise RuntimeError("Device sequence/clock reset; reconnect and recalibrate")
                 self.last = row
                 self.last_sample_host = now
+                for side in range(2):
+                    if row[4+side] == 1:
+                        self.latest_sides[side] = row
+                        self.latest_side_host[side] = now
+                    elif row[4+side] < 0:
+                        self.latest_sides[side] = None
                 self.recent.append(row)
+                if self.preview_enabled:
+                    self.preview_rows.append(row)
                 if self.run:
                     self.run.sample(row, self.gps_at(row[1]))
                 if self.calibrating:
@@ -233,13 +288,17 @@ class Capture:
                     self.calibration_message = f"Keep still: {elapsed:.1f}/{CALIBRATION_SECONDS:.0f} s"
                     if elapsed >= CALIBRATION_SECONDS:
                         self.calibrating = False
-                        try:
-                            self.calibration = stationary_result(self.baseline, self.device)
+                        self.calibration_report = stationary_report(self.baseline, self.device)
+                        if self.calibration_report["passed"]:
+                            self.calibration = self.calibration_report["profile"]
                             self.calibration["captured_host_utc"] = utc_now()
                             self.calibration_message = "IMU baseline ready. Waiting for GPS and confirmation."
-                        except ValueError as exc:
+                        else:
                             self.calibration = None
-                            self.calibration_message = str(exc) + "; retry calibration."
+                            self.calibration_message = self.calibration_report["errors"][0]+"; retry calibration."
+                        self.preview_rows.clear()
+                        self.preview_epoch += 1
+                        self.notices.append(("calibration_finished", copy.deepcopy(self.calibration_report)))
             elif line.startswith("N,"):
                 _, tick, sentence = line.split(",", 2)
                 tick = int(tick)
@@ -269,7 +328,12 @@ class Capture:
                     annotation.update(device_us=tick, ack_host_utc=utc_now())
                     annotation.update(zip(GPS_FIELDS, self.gps_at(tick)))
                     self.run.writers["annotations.csv"].writerow([annotation.get(k, "") for k in ANNOTATION_FIELDS])
-                    self.last_annotation = f"Saved {annotation['action']}: {annotation['class']} at {tick/1e6:.3f} s"
+                    label = annotation['class'].replace('_', ' ') or 'last label'
+                    verb = {"mark": "Logged", "start": "Started", "end": "Ended", "undo": "Undid"}[annotation['action']]
+                    if annotation['action'] == 'start' and self.active_section and self.active_section['encounter'] == annotation['encounter_id']:
+                        self.active_section['start_device_us'] = tick
+                    self.last_annotation = f"{verb} {label} at {tick/1e6:.3f} s"
+                    self.notices.append(("log", self.last_annotation))
             elif line and self.run:
                 self.run.event("device_message", line=line)
         except (ValueError, KeyError, TypeError, UnicodeError) as exc:
@@ -291,8 +355,8 @@ class Capture:
         return ["", "", "", 0, "", "", "", ""]
 
     def sensor_ready(self, now):
-        return bool(self.device and self.last and self.last[4] and self.last[5] and
-                    now-self.last_sample_host <= 0.5)
+        return bool(self.device and all(self.latest_sides) and
+                    all(now-t <= 0.5 for t in self.latest_side_host))
 
     def gps_ready(self, now, stationary=False):
         if not self.gps or not self.sensor_ready(now):
@@ -339,8 +403,12 @@ class Capture:
             raise ValueError("Waiting for valid live data from both IMUs")
         self.baseline = []
         self.calibration = None
+        self.calibration_report = None
+        self.preview_rows.clear()
+        self.preview_epoch += 1
         self.confirmed = False
         self.calibrating = True
+        self.notices.append(("log", "Stationary baseline started; keep still for 20 s"))
         self.calibration_message = "Keep the vehicle still for 20 seconds."
 
     def confirm(self, now, attested=False):
@@ -360,6 +428,7 @@ class Capture:
                                                    "minimum_consecutive_fixes": 5}
         self.calibration["operator_attestation"] = "Level ground, fixed mounts and physically aligned forward axes"
         self.calibration_message = "Calibration confirmed. Keep mounts unchanged."
+        self.notices.append(("log", "IMU baseline and GPS confirmed"))
 
     def start(self, name, notes, now):
         if self.run:
@@ -384,6 +453,7 @@ class Capture:
         self.pending[token] = annotation
         self.run.event("marker_requested", **annotation)
         self.outgoing.append(f"MARK {token}\n".encode("ascii"))
+        self.notices.append(("log", f"Requested {action}: {label.replace('_', ' ') or 'last label'}; waiting for device acknowledgement"))
         return token
 
     def annotate(self, label, condition=""):
@@ -421,6 +491,8 @@ class Capture:
         if not self.run:
             return
         run = self.run
+        run.manifest["last_sample_device_us"] = run.last[3] if run.last else None
+        run.manifest["open_section_at_end"] = copy.deepcopy(self.active_section)
         try:
             summary = run.finish(status, reason, self.pending)
             self.last_summary = {"path": str(run.path.resolve()), **summary}
@@ -431,21 +503,48 @@ class Capture:
             self.outgoing.clear()
             self.active_section = None
 
+    def set_preview(self, enabled):
+        if enabled != self.preview_enabled:
+            self.preview_enabled = enabled
+            self.preview_rows.clear()
+            self.preview_epoch += 1
+
+    def preview_batch(self):
+        rows = list(self.preview_rows)
+        self.preview_rows.clear()
+        batch = []
+        for row in rows:
+            if self.calibration:
+                values = corrected_values(row, self.calibration, self.device)
+            else:
+                values = [([v/self.device["accel_lsb_per_g"] for v in row[start:start+3]] +
+                           [v/self.device["gyro_lsb_per_dps"] for v in row[start+3:start+6]])
+                          if row[4+i] == 1 else None for i, start in enumerate((8, 14))]
+            batch.append((row[0], row[1], row[2], values[0], values[1], row[4], row[5]))
+        return {"epoch": self.preview_epoch, "rows": batch}
+
     def snapshot(self, now):
         gps = self.gps[-1] if self.gps else None
         problem = self.confirmation_problem(now) if not self.confirmed and not self.run else None
-        values = None
-        if self.last and self.device:
+        values = [None, None]
+        for i, row in enumerate(self.latest_sides):
+            if row is None or now-self.latest_side_host[i] > .5:
+                continue
             if self.calibration:
-                values = corrected_values(self.last, self.calibration, self.device)
+                values[i] = corrected_values(row, self.calibration, self.device)[i]
             else:
-                values = [[v / self.device["accel_lsb_per_g"] for v in self.last[start:start+3]] +
-                          [v / self.device["gyro_lsb_per_dps"] for v in self.last[start+3:start+6]]
-                          if self.last[ok] else None for start, ok in ((8, 4), (14, 5))]
+                start = 8+6*i
+                values[i] = ([v/self.device["accel_lsb_per_g"] for v in row[start:start+3]] +
+                             [v/self.device["gyro_lsb_per_dps"] for v in row[start+3:start+6]])
         return {"device_ready": bool(self.device), "sensors_ready": self.sensor_ready(now),
-                "left_ok": bool(self.last and self.last[4] and now-self.last_sample_host <= .5),
-                "right_ok": bool(self.last and self.last[5] and now-self.last_sample_host <= .5),
-                "gps_ready": self.gps_ready(now), "gps": copy.deepcopy(gps),
+                "device_us": self.last[3] if self.last else None,
+                "left_ok": values[0] is not None,
+                "right_ok": values[1] is not None,
+                "gps_ready": self.gps_ready(now),
+                "gps_live": bool(gps and gps["valid"] and gps["utc"] and
+                                 now-gps["host_monotonic"] <= GPS_MAX_AGE_S),
+                "gps": copy.deepcopy(gps),
+                "gps_age_s": max(0., now-gps["host_monotonic"]) if gps else None,
                 "calibrating": self.calibrating,
                 "can_confirm": not self.confirmed and not self.run and problem is None,
                 "confirmation_message": problem or "IMU and GPS ready. Confirm calibration.",
@@ -466,6 +565,7 @@ class SerialWorker(threading.Thread):
         self.commands = queue.Queue()
         self.snapshots = queue.Queue(maxsize=1)
         self.events = queue.Queue()
+        self.preview_batches = queue.Queue(maxsize=1)
         self.stop_deadline = None
         self.disconnect_after_stop = False
 
@@ -473,6 +573,9 @@ class SerialWorker(threading.Thread):
         self.commands.put((action, details))
 
     def handle_command(self, action, details, now):
+        if action == "preview":
+            self.model.set_preview(bool(details.get("enabled")))
+            return
         if self.stop_deadline is not None and action not in {"disconnect", "stop"}:
             raise ValueError("Finishing the run; wait for pending markers")
         if action == "calibrate":
@@ -496,12 +599,13 @@ class SerialWorker(threading.Thread):
 
     def run(self):
         import serial
+        buffer = bytearray()
         try:
             with serial.Serial(self.port_name, 921600, timeout=.05, write_timeout=1) as port:
                 self.events.put(("connected", self.port_name))
                 buffer = bytearray()
                 started = last_rx = last_flush = last_info = time.monotonic()
-                last_snapshot = 0.
+                last_snapshot = last_preview = 0.
                 port.write(b"INFO\n")
                 while True:
                     chunk = port.read(min(port.in_waiting or 1, 8192))
@@ -543,10 +647,19 @@ class SerialWorker(threading.Thread):
                     if self.disconnect_after_stop and not self.model.run:
                         break
                     if self.model.run and now-last_flush >= 1:
+                        self.model.run.manifest["active_section_checkpoint"] = copy.deepcopy(self.model.active_section)
                         self.model.run.flush()
                         last_flush = now
                     while self.model.notices:
                         self.events.put(self.model.notices.popleft())
+                    if self.model.preview_enabled and now-last_preview >= .05:
+                        batch = self.model.preview_batch()
+                        try:
+                            self.preview_batches.get_nowait()
+                        except queue.Empty:
+                            pass
+                        self.preview_batches.put_nowait(batch)
+                        last_preview = now
                     if now-last_snapshot >= .2:
                         snapshot = self.model.snapshot(now)
                         snapshot["stopping"] = self.stop_deadline is not None
@@ -559,6 +672,15 @@ class SerialWorker(threading.Thread):
                 while self.model.notices:
                     self.events.put(self.model.notices.popleft())
         except Exception as exc:
+            if self.model.run:
+                self.model.run.manifest["incomplete_serial_tail_bytes"] = len(buffer)
+            if self.model.calibrating:
+                self.model.calibrating = False
+                report = stationary_report(self.model.baseline, self.model.device)
+                report["passed"] = False
+                report["errors"].insert(0, f"Capture interrupted: {exc}")
+                self.model.calibration_report = report
+                self.model.notices.append(("calibration_finished", report))
             try:
                 self.model.finish("failed", str(exc))
             except Exception as close_exc:

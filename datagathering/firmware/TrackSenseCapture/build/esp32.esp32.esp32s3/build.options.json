@@ -1,0 +1,9 @@
+{
+  "additionalFiles": "",
+  "compiler.optimization_flags": "-Os",
+  "customBuildProperties": "",
+  "fqbn": "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,USBMode=hwcdc,CDCOnBoot=default",
+  "hardwareFolders": "/home/notsoeazy/.arduino15/packages/esp32/hardware/esp32/3.3.12,/home/notsoeazy/.arduino15/packages/esp32/hardware/esp32/3.3.12",
+  "otherLibrariesFolders": "/home/notsoeazy/Arduino/libraries",
+  "sketchLocation": "/home/notsoeazy/Documents/school/TrackSense/datagathering/firmware/TrackSenseCapture"
+}

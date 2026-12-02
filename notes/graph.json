@@ -1,0 +1,950 @@
+{
+  "schema_version": "1.0",
+  "project": "TrackSense",
+  "canonical_paper": {
+    "title": "TrackSense \u2014 Chapters 1\u20133 (Classification-Focused Revision)",
+    "doc_id": "11IdUI4NIHfu42naKRtU4GsaJlCva7lo0iDQ5S-xJdpk",
+    "url": "https://docs.google.com/document/d/11IdUI4NIHfu42naKRtU4GsaJlCva7lo0iDQ5S-xJdpk/edit?usp=drivesdk"
+  },
+  "superseded_paper": {
+    "title": "TrackSense: An ESP32-Based Road Hazard Detection and Mapping System Using Inertial Sensors and Convolutional Neural Networks",
+    "doc_id": "1PDNrsRBD3s3cxZhsJ77T3exGTO6e-um1kgQIEPL7oFI",
+    "url": "https://docs.google.com/document/d/1PDNrsRBD3s3cxZhsJ77T3exGTO6e-um1kgQIEPL7oFI/edit?usp=drivesdk"
+  },
+  "entrypoint": "README.md",
+  "node_count": 16,
+  "edge_count": 79,
+  "nodes": [
+    {
+      "id": "project-charter",
+      "title": "Project Charter, Objectives & Scope",
+      "domain": "00-overview",
+      "path": "00-overview/project-charter.md",
+      "paper_sections": [
+        "Abstract",
+        "1.1",
+        "1.2",
+        "1.3",
+        "1.4",
+        "1.5"
+      ],
+      "tags": [
+        "overview",
+        "abstract",
+        "research-questions",
+        "objectives",
+        "scope",
+        "delimitations",
+        "naga-city"
+      ],
+      "depends_on": [],
+      "relates_to": [
+        "version-diff",
+        "road-taxonomy",
+        "dataset-and-collection",
+        "testing-and-metrics"
+      ],
+      "implemented_in": [
+        "README.md"
+      ]
+    },
+    {
+      "id": "version-diff",
+      "title": "Paper Version Diff (Original vs. Classification-Focused Revision)",
+      "domain": "00-overview",
+      "path": "00-overview/version-diff.md",
+      "paper_sections": [
+        "Abstract",
+        "Ch 1",
+        "Ch 2",
+        "Ch 3",
+        "References"
+      ],
+      "tags": [
+        "diff",
+        "revision",
+        "scope-changes",
+        "removed-features",
+        "governance"
+      ],
+      "depends_on": [
+        "project-charter"
+      ],
+      "relates_to": [
+        "signal-processing-windowing",
+        "dataset-and-collection",
+        "telemetry-and-backend",
+        "survey-report-ui",
+        "testing-and-metrics"
+      ],
+      "implemented_in": []
+    },
+    {
+      "id": "related-studies",
+      "title": "Related Literature Benchmarks & Key References",
+      "domain": "01-theory",
+      "path": "01-theory/related-studies.md",
+      "paper_sections": [
+        "2.3",
+        "Table 2.2",
+        "References [1]\u2013[45]"
+      ],
+      "tags": [
+        "rrl",
+        "benchmarks",
+        "daud",
+        "carlos",
+        "arce-saenz",
+        "raslan",
+        "melo",
+        "citations"
+      ],
+      "depends_on": [
+        "project-charter"
+      ],
+      "relates_to": [
+        "road-taxonomy",
+        "suspension-and-imu-physics",
+        "cnn-architecture-training",
+        "quantization-and-edge",
+        "testing-and-metrics"
+      ],
+      "implemented_in": []
+    },
+    {
+      "id": "road-taxonomy",
+      "title": "Road Surface Taxonomy & Labeling Precedence",
+      "domain": "01-theory",
+      "path": "01-theory/road-taxonomy.md",
+      "paper_sections": [
+        "2.1.1",
+        "3.1.1 (Table 3.2)",
+        "3.1.2"
+      ],
+      "tags": [
+        "taxonomy",
+        "classes",
+        "pothole",
+        "speed-bump",
+        "bad-road",
+        "normal-road",
+        "astm-d6433",
+        "dpwh-rocond",
+        "precedence"
+      ],
+      "depends_on": [
+        "project-charter"
+      ],
+      "relates_to": [
+        "suspension-and-imu-physics",
+        "dataset-and-collection",
+        "cnn-architecture-training",
+        "survey-report-ui"
+      ],
+      "implemented_in": [
+        "datagathering/docs/dataset-plan.md"
+      ]
+    },
+    {
+      "id": "signal-processing-windowing",
+      "title": "Digital Signal Conditioning & Comparative Windowing (Model A vs. Model B)",
+      "domain": "01-theory",
+      "path": "01-theory/signal-processing-windowing.md",
+      "paper_sections": [
+        "2.1.5",
+        "2.1.6",
+        "2.1.8",
+        "2.1.9",
+        "3.1.1 (Parts 4\u20135)"
+      ],
+      "tags": [
+        "dsp",
+        "hpf",
+        "lpf",
+        "bandpass",
+        "doppler-speed",
+        "windowing",
+        "model-a",
+        "model-b",
+        "spatial-windowing",
+        "fixed-time",
+        "tensor-64x13",
+        "anti-aliasing"
+      ],
+      "depends_on": [
+        "suspension-and-imu-physics"
+      ],
+      "relates_to": [
+        "dataset-and-collection",
+        "cnn-architecture-training",
+        "quantization-and-edge",
+        "testing-and-metrics"
+      ],
+      "implemented_in": [
+        "datagathering/docs/dataset-plan.md"
+      ]
+    },
+    {
+      "id": "suspension-and-imu-physics",
+      "title": "Vehicle Suspension Dynamics & 6-DOF IMU Physics",
+      "domain": "01-theory",
+      "path": "01-theory/suspension-and-imu-physics.md",
+      "paper_sections": [
+        "2.1.2",
+        "2.1.3",
+        "2.1.4",
+        "3.2.1"
+      ],
+      "tags": [
+        "quarter-car",
+        "unsprung-mass",
+        "sprung-mass",
+        "6-dof",
+        "sae-j670",
+        "gravity",
+        "orientation",
+        "bilateral-sensing"
+      ],
+      "depends_on": [
+        "road-taxonomy"
+      ],
+      "relates_to": [
+        "signal-processing-windowing",
+        "wiring-power-calibration",
+        "related-studies"
+      ],
+      "implemented_in": [
+        "datagathering/docs/calibration.md"
+      ]
+    },
+    {
+      "id": "components-and-bom",
+      "title": "Hardware Components, Specifications & Bill of Materials",
+      "domain": "02-hardware",
+      "path": "02-hardware/components-and-bom.md",
+      "paper_sections": [
+        "2.2 (Table 2.1",
+        "2.2.1\u20132.2.7)",
+        "3.2.4",
+        "3.3 (Tables 3.4\u20133.6)"
+      ],
+      "tags": [
+        "hardware",
+        "bom",
+        "esp32-s3",
+        "icm-20649",
+        "pca9615",
+        "qwiicbus",
+        "neo-m8n",
+        "4g-modem",
+        "enclosure",
+        "cost",
+        "php"
+      ],
+      "depends_on": [
+        "suspension-and-imu-physics"
+      ],
+      "relates_to": [
+        "wiring-power-calibration",
+        "paper-vs-implementation",
+        "quantization-and-edge",
+        "telemetry-and-backend"
+      ],
+      "implemented_in": [
+        "README.md",
+        "datagathering/docs/board-connections.md"
+      ]
+    },
+    {
+      "id": "paper-vs-implementation",
+      "title": "Paper vs. Implementation Conflicts & Manuscript Errata",
+      "domain": "02-hardware",
+      "path": "02-hardware/paper-vs-implementation.md",
+      "paper_sections": [
+        "2.2.8",
+        "3.1.1",
+        "3.1.2",
+        "3.2.2",
+        "3.2.3"
+      ],
+      "tags": [
+        "conflicts",
+        "errata",
+        "typos",
+        "firmware-truth",
+        "audit",
+        "hardware-deltas"
+      ],
+      "depends_on": [
+        "wiring-power-calibration",
+        "version-diff"
+      ],
+      "relates_to": [
+        "components-and-bom",
+        "dataset-and-collection",
+        "cnn-architecture-training"
+      ],
+      "implemented_in": [
+        "datagathering/docs/paper-review.md",
+        "README.md"
+      ]
+    },
+    {
+      "id": "wiring-power-calibration",
+      "title": "Electrical Wiring, Power Budget, Calibration & In-Cabin Logging",
+      "domain": "02-hardware",
+      "path": "02-hardware/wiring-power-calibration.md",
+      "paper_sections": [
+        "2.2.8",
+        "3.2.1",
+        "3.2.2",
+        "3.2.3",
+        "3.2.5"
+      ],
+      "tags": [
+        "wiring",
+        "pinout",
+        "i2c",
+        "cat5e",
+        "power-budget",
+        "calibration",
+        "dashcam",
+        "logger",
+        "esp32-s3"
+      ],
+      "depends_on": [
+        "components-and-bom"
+      ],
+      "relates_to": [
+        "paper-vs-implementation",
+        "suspension-and-imu-physics",
+        "dataset-and-collection"
+      ],
+      "implemented_in": [
+        "README.md",
+        "datagathering/docs/board-connections.md",
+        "datagathering/docs/calibration.md",
+        "datagathering/docs/gps-configuration.md"
+      ]
+    },
+    {
+      "id": "cnn-architecture-training",
+      "title": "1D-CNN Architecture, Loss & Training Protocol",
+      "domain": "03-ml-tinyml",
+      "path": "03-ml-tinyml/cnn-architecture-training.md",
+      "paper_sections": [
+        "2.1.9",
+        "3.1.2 (Parts 1\u20134",
+        "Table 3.2)"
+      ],
+      "tags": [
+        "1d-cnn",
+        "keras",
+        "tensorflow",
+        "architecture",
+        "adam",
+        "cross-entropy",
+        "class-weights",
+        "callbacks",
+        "rtx-3050"
+      ],
+      "depends_on": [
+        "signal-processing-windowing",
+        "dataset-and-collection"
+      ],
+      "relates_to": [
+        "quantization-and-edge",
+        "testing-and-metrics",
+        "related-studies"
+      ],
+      "implemented_in": []
+    },
+    {
+      "id": "dataset-and-collection",
+      "title": "Field Data Collection, Speed Bands, Partitioning & Balancing",
+      "domain": "03-ml-tinyml",
+      "path": "03-ml-tinyml/dataset-and-collection.md",
+      "paper_sections": [
+        "2.1.7",
+        "2.1.11",
+        "3.1.1 (Parts 1\u20133)",
+        "3.1.2 (Part 4)"
+      ],
+      "tags": [
+        "dataset",
+        "speed-bands",
+        "ordinances",
+        "naga-city",
+        "augmentation",
+        "grouped-split",
+        "leakage",
+        "annotation"
+      ],
+      "depends_on": [
+        "road-taxonomy",
+        "signal-processing-windowing"
+      ],
+      "relates_to": [
+        "cnn-architecture-training",
+        "testing-and-metrics",
+        "wiring-power-calibration"
+      ],
+      "implemented_in": [
+        "datagathering/docs/dataset-plan.md",
+        "README.md"
+      ]
+    },
+    {
+      "id": "quantization-and-edge",
+      "title": "INT8 Post-Training Quantization & ESP32-S3 Edge Deployment",
+      "domain": "03-ml-tinyml",
+      "path": "03-ml-tinyml/quantization-and-edge.md",
+      "paper_sections": [
+        "2.1.10",
+        "3.1.3",
+        "3.5.2"
+      ],
+      "tags": [
+        "tinyml",
+        "tflite-micro",
+        "int8",
+        "quantization",
+        "tensor-arena",
+        "esp32-s3",
+        "dual-core",
+        "latency"
+      ],
+      "depends_on": [
+        "cnn-architecture-training",
+        "components-and-bom"
+      ],
+      "relates_to": [
+        "signal-processing-windowing",
+        "telemetry-and-backend",
+        "testing-and-metrics"
+      ],
+      "implemented_in": []
+    },
+    {
+      "id": "survey-report-ui",
+      "title": "Map-Based Road Condition Survey Report (Frontend UI)",
+      "domain": "04-telemetry-gis",
+      "path": "04-telemetry-gis/survey-report-ui.md",
+      "paper_sections": [
+        "1.5 (#9)",
+        "3.1.5",
+        "3.3 (Table 3.6)"
+      ],
+      "tags": [
+        "frontend",
+        "leaflet",
+        "osm",
+        "vercel",
+        "survey-report",
+        "mapping",
+        "scope-boundaries"
+      ],
+      "depends_on": [
+        "telemetry-and-backend",
+        "road-taxonomy"
+      ],
+      "relates_to": [
+        "version-diff",
+        "components-and-bom"
+      ],
+      "implemented_in": []
+    },
+    {
+      "id": "telemetry-and-backend",
+      "title": "Event-Driven Telemetry, MQTT, PostGIS & Spatial Consolidation",
+      "domain": "04-telemetry-gis",
+      "path": "04-telemetry-gis/telemetry-and-backend.md",
+      "paper_sections": [
+        "2.1.12",
+        "3.1.4 (Parts 1\u20135)"
+      ],
+      "tags": [
+        "telemetry",
+        "mqtt",
+        "qos1",
+        "hivemq",
+        "supabase",
+        "postgis",
+        "json-payload",
+        "dbscan",
+        "haversine",
+        "idempotency"
+      ],
+      "depends_on": [
+        "quantization-and-edge",
+        "road-taxonomy"
+      ],
+      "relates_to": [
+        "survey-report-ui",
+        "version-diff",
+        "testing-and-metrics"
+      ],
+      "implemented_in": []
+    },
+    {
+      "id": "schedule-milestones",
+      "title": "Development Schedule, WBS & Milestones (23-Week Plan)",
+      "domain": "05-evaluation-plan",
+      "path": "05-evaluation-plan/schedule-milestones.md",
+      "paper_sections": [
+        "3.4 (Table 3.7",
+        "Figure 3.5)"
+      ],
+      "tags": [
+        "schedule",
+        "wbs",
+        "gantt",
+        "milestones",
+        "timeline",
+        "defense"
+      ],
+      "depends_on": [
+        "project-charter"
+      ],
+      "relates_to": [
+        "components-and-bom",
+        "dataset-and-collection",
+        "testing-and-metrics"
+      ],
+      "implemented_in": []
+    },
+    {
+      "id": "testing-and-metrics",
+      "title": "Field Testing Protocol & Quantitative Evaluation Criteria",
+      "domain": "05-evaluation-plan",
+      "path": "05-evaluation-plan/testing-and-metrics.md",
+      "paper_sections": [
+        "3.5.1 (Table 3.8)",
+        "3.5.2 (Table 3.9)"
+      ],
+      "tags": [
+        "evaluation",
+        "field-testing",
+        "25-runs",
+        "confusion-matrix",
+        "macro-f1",
+        "paired-comparison",
+        "bootstrap-ci",
+        "haversine",
+        "latency",
+        "abstention"
+      ],
+      "depends_on": [
+        "dataset-and-collection",
+        "signal-processing-windowing",
+        "quantization-and-edge",
+        "telemetry-and-backend"
+      ],
+      "relates_to": [
+        "project-charter",
+        "version-diff",
+        "related-studies"
+      ],
+      "implemented_in": [
+        "datagathering/docs/verification.md"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "source": "project-charter",
+      "target": "version-diff",
+      "type": "relates_to"
+    },
+    {
+      "source": "project-charter",
+      "target": "road-taxonomy",
+      "type": "relates_to"
+    },
+    {
+      "source": "project-charter",
+      "target": "dataset-and-collection",
+      "type": "relates_to"
+    },
+    {
+      "source": "project-charter",
+      "target": "testing-and-metrics",
+      "type": "relates_to"
+    },
+    {
+      "source": "project-charter",
+      "target": "version-diff",
+      "type": "depends_on"
+    },
+    {
+      "source": "version-diff",
+      "target": "signal-processing-windowing",
+      "type": "relates_to"
+    },
+    {
+      "source": "version-diff",
+      "target": "dataset-and-collection",
+      "type": "relates_to"
+    },
+    {
+      "source": "version-diff",
+      "target": "telemetry-and-backend",
+      "type": "relates_to"
+    },
+    {
+      "source": "version-diff",
+      "target": "survey-report-ui",
+      "type": "relates_to"
+    },
+    {
+      "source": "version-diff",
+      "target": "testing-and-metrics",
+      "type": "relates_to"
+    },
+    {
+      "source": "project-charter",
+      "target": "related-studies",
+      "type": "depends_on"
+    },
+    {
+      "source": "related-studies",
+      "target": "road-taxonomy",
+      "type": "relates_to"
+    },
+    {
+      "source": "related-studies",
+      "target": "suspension-and-imu-physics",
+      "type": "relates_to"
+    },
+    {
+      "source": "related-studies",
+      "target": "cnn-architecture-training",
+      "type": "relates_to"
+    },
+    {
+      "source": "related-studies",
+      "target": "quantization-and-edge",
+      "type": "relates_to"
+    },
+    {
+      "source": "related-studies",
+      "target": "testing-and-metrics",
+      "type": "relates_to"
+    },
+    {
+      "source": "project-charter",
+      "target": "road-taxonomy",
+      "type": "depends_on"
+    },
+    {
+      "source": "road-taxonomy",
+      "target": "suspension-and-imu-physics",
+      "type": "relates_to"
+    },
+    {
+      "source": "road-taxonomy",
+      "target": "dataset-and-collection",
+      "type": "relates_to"
+    },
+    {
+      "source": "road-taxonomy",
+      "target": "cnn-architecture-training",
+      "type": "relates_to"
+    },
+    {
+      "source": "road-taxonomy",
+      "target": "survey-report-ui",
+      "type": "relates_to"
+    },
+    {
+      "source": "suspension-and-imu-physics",
+      "target": "signal-processing-windowing",
+      "type": "depends_on"
+    },
+    {
+      "source": "signal-processing-windowing",
+      "target": "dataset-and-collection",
+      "type": "relates_to"
+    },
+    {
+      "source": "signal-processing-windowing",
+      "target": "cnn-architecture-training",
+      "type": "relates_to"
+    },
+    {
+      "source": "signal-processing-windowing",
+      "target": "quantization-and-edge",
+      "type": "relates_to"
+    },
+    {
+      "source": "signal-processing-windowing",
+      "target": "testing-and-metrics",
+      "type": "relates_to"
+    },
+    {
+      "source": "road-taxonomy",
+      "target": "suspension-and-imu-physics",
+      "type": "depends_on"
+    },
+    {
+      "source": "suspension-and-imu-physics",
+      "target": "signal-processing-windowing",
+      "type": "relates_to"
+    },
+    {
+      "source": "suspension-and-imu-physics",
+      "target": "wiring-power-calibration",
+      "type": "relates_to"
+    },
+    {
+      "source": "suspension-and-imu-physics",
+      "target": "related-studies",
+      "type": "relates_to"
+    },
+    {
+      "source": "suspension-and-imu-physics",
+      "target": "components-and-bom",
+      "type": "depends_on"
+    },
+    {
+      "source": "components-and-bom",
+      "target": "wiring-power-calibration",
+      "type": "relates_to"
+    },
+    {
+      "source": "components-and-bom",
+      "target": "paper-vs-implementation",
+      "type": "relates_to"
+    },
+    {
+      "source": "components-and-bom",
+      "target": "quantization-and-edge",
+      "type": "relates_to"
+    },
+    {
+      "source": "components-and-bom",
+      "target": "telemetry-and-backend",
+      "type": "relates_to"
+    },
+    {
+      "source": "wiring-power-calibration",
+      "target": "paper-vs-implementation",
+      "type": "depends_on"
+    },
+    {
+      "source": "version-diff",
+      "target": "paper-vs-implementation",
+      "type": "depends_on"
+    },
+    {
+      "source": "paper-vs-implementation",
+      "target": "components-and-bom",
+      "type": "relates_to"
+    },
+    {
+      "source": "paper-vs-implementation",
+      "target": "dataset-and-collection",
+      "type": "relates_to"
+    },
+    {
+      "source": "paper-vs-implementation",
+      "target": "cnn-architecture-training",
+      "type": "relates_to"
+    },
+    {
+      "source": "components-and-bom",
+      "target": "wiring-power-calibration",
+      "type": "depends_on"
+    },
+    {
+      "source": "wiring-power-calibration",
+      "target": "paper-vs-implementation",
+      "type": "relates_to"
+    },
+    {
+      "source": "wiring-power-calibration",
+      "target": "suspension-and-imu-physics",
+      "type": "relates_to"
+    },
+    {
+      "source": "wiring-power-calibration",
+      "target": "dataset-and-collection",
+      "type": "relates_to"
+    },
+    {
+      "source": "signal-processing-windowing",
+      "target": "cnn-architecture-training",
+      "type": "depends_on"
+    },
+    {
+      "source": "dataset-and-collection",
+      "target": "cnn-architecture-training",
+      "type": "depends_on"
+    },
+    {
+      "source": "cnn-architecture-training",
+      "target": "quantization-and-edge",
+      "type": "relates_to"
+    },
+    {
+      "source": "cnn-architecture-training",
+      "target": "testing-and-metrics",
+      "type": "relates_to"
+    },
+    {
+      "source": "cnn-architecture-training",
+      "target": "related-studies",
+      "type": "relates_to"
+    },
+    {
+      "source": "road-taxonomy",
+      "target": "dataset-and-collection",
+      "type": "depends_on"
+    },
+    {
+      "source": "signal-processing-windowing",
+      "target": "dataset-and-collection",
+      "type": "depends_on"
+    },
+    {
+      "source": "dataset-and-collection",
+      "target": "cnn-architecture-training",
+      "type": "relates_to"
+    },
+    {
+      "source": "dataset-and-collection",
+      "target": "testing-and-metrics",
+      "type": "relates_to"
+    },
+    {
+      "source": "dataset-and-collection",
+      "target": "wiring-power-calibration",
+      "type": "relates_to"
+    },
+    {
+      "source": "cnn-architecture-training",
+      "target": "quantization-and-edge",
+      "type": "depends_on"
+    },
+    {
+      "source": "components-and-bom",
+      "target": "quantization-and-edge",
+      "type": "depends_on"
+    },
+    {
+      "source": "quantization-and-edge",
+      "target": "signal-processing-windowing",
+      "type": "relates_to"
+    },
+    {
+      "source": "quantization-and-edge",
+      "target": "telemetry-and-backend",
+      "type": "relates_to"
+    },
+    {
+      "source": "quantization-and-edge",
+      "target": "testing-and-metrics",
+      "type": "relates_to"
+    },
+    {
+      "source": "telemetry-and-backend",
+      "target": "survey-report-ui",
+      "type": "depends_on"
+    },
+    {
+      "source": "road-taxonomy",
+      "target": "survey-report-ui",
+      "type": "depends_on"
+    },
+    {
+      "source": "survey-report-ui",
+      "target": "version-diff",
+      "type": "relates_to"
+    },
+    {
+      "source": "survey-report-ui",
+      "target": "components-and-bom",
+      "type": "relates_to"
+    },
+    {
+      "source": "quantization-and-edge",
+      "target": "telemetry-and-backend",
+      "type": "depends_on"
+    },
+    {
+      "source": "road-taxonomy",
+      "target": "telemetry-and-backend",
+      "type": "depends_on"
+    },
+    {
+      "source": "telemetry-and-backend",
+      "target": "survey-report-ui",
+      "type": "relates_to"
+    },
+    {
+      "source": "telemetry-and-backend",
+      "target": "version-diff",
+      "type": "relates_to"
+    },
+    {
+      "source": "telemetry-and-backend",
+      "target": "testing-and-metrics",
+      "type": "relates_to"
+    },
+    {
+      "source": "project-charter",
+      "target": "schedule-milestones",
+      "type": "depends_on"
+    },
+    {
+      "source": "schedule-milestones",
+      "target": "components-and-bom",
+      "type": "relates_to"
+    },
+    {
+      "source": "schedule-milestones",
+      "target": "dataset-and-collection",
+      "type": "relates_to"
+    },
+    {
+      "source": "schedule-milestones",
+      "target": "testing-and-metrics",
+      "type": "relates_to"
+    },
+    {
+      "source": "dataset-and-collection",
+      "target": "testing-and-metrics",
+      "type": "depends_on"
+    },
+    {
+      "source": "signal-processing-windowing",
+      "target": "testing-and-metrics",
+      "type": "depends_on"
+    },
+    {
+      "source": "quantization-and-edge",
+      "target": "testing-and-metrics",
+      "type": "depends_on"
+    },
+    {
+      "source": "telemetry-and-backend",
+      "target": "testing-and-metrics",
+      "type": "depends_on"
+    },
+    {
+      "source": "testing-and-metrics",
+      "target": "project-charter",
+      "type": "relates_to"
+    },
+    {
+      "source": "testing-and-metrics",
+      "target": "version-diff",
+      "type": "relates_to"
+    },
+    {
+      "source": "testing-and-metrics",
+      "target": "related-studies",
+      "type": "relates_to"
+    }
+  ]
+}

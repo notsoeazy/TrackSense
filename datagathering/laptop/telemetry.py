@@ -3,9 +3,9 @@ import math
 from datetime import datetime, timezone
 
 SAMPLE_FIELDS = ["seq", "left_us", "right_us", "done_us", "left_ok", "right_ok",
-                 "queue_drops", "missed_slots"] + [
+                 "queue_drops", "acquisition_faults"] + [
     f"{side}_{axis}_count" for side in ("left", "right")
-    for axis in ("ax", "ay", "az", "gx", "gy", "gz")]
+    for axis in ("ax", "ay", "az", "gx", "gy", "gz")] + ["left_fifo_bytes", "right_fifo_bytes"]
 
 
 def utc_now():
@@ -61,16 +61,22 @@ def parse_sample(line):
     values = [int(x) for x in fields[1:]]
     if any(x < 0 for x in values[:4] + values[6:8]):
         raise ValueError("negative time, sequence or counter")
-    if values[4] not in (0, 1) or values[5] not in (0, 1):
+    if values[4] not in (-1, 0, 1) or values[5] not in (-1, 0, 1):
         raise ValueError("invalid IMU status")
+    if values[4] == 0 and values[5] == 0:
+        raise ValueError("empty IMU record")
     if not values[1] <= values[2] <= values[3]:
         raise ValueError("IMU timestamps out of order")
-    if any(not -32768 <= x <= 32767 for x in values[8:]):
+    if any(not -32768 <= x <= 32767 for x in values[8:20]):
         raise ValueError("raw count outside int16")
-    # Failed bus reads are missing measurements, never valid zero acceleration.
-    if not values[4]:
+    if any(not 0 <= x <= 8191 for x in values[20:22]):
+        raise ValueError("invalid FIFO byte count")
+    if any(values[ok] == 1 and values[depth] < 12 for ok, depth in ((4, 20), (5, 21))):
+        raise ValueError("sample without a complete FIFO packet")
+    # Empty FIFOs and faults are missing measurements, never zero acceleration.
+    if values[4] != 1:
         values[8:14] = [""] * 6
-    if not values[5]:
+    if values[5] != 1:
         values[14:20] = [""] * 6
     return values
 

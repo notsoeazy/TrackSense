@@ -132,9 +132,10 @@ window-generation pipeline be applied.
 ## Quick troubleshooting
 
 - **No GPS / Confirm disabled:** check the antenna outdoors, receiver baud, RMC
-  validity and configured 5 Hz output. The capture firmware expects 38400 baud by
-  default and does not configure the receiver. Old 1 Hz output may show coordinates
-  but will not pass the five-fix readiness interval.
+  validity and actual 5 Hz output. The team must save 38400 baud, 8N1
+  and 5 Hz RMC/GGA in u-center. Firmware only receives and does not repair settings.
+  See [GPS configuration](gps-configuration.md) for detection limits and recovery.
+  Old 1 Hz output may show coordinates but will not pass the five-fix readiness interval.
 - **GPS speed fluctuates above 2 km/h while parked:** inspect reception/antenna;
   improve the fix instead of treating it as a valid stationary reference.
 - **Pose changed:** return to the original pose or repeat the 20-second calibration.
@@ -142,3 +143,22 @@ window-generation pipeline be applied.
   physical motion and supply. A stationary offset subtraction is not a valid fix.
 - **Raw XYZ are not zero:** expected; raw gravity and mounting tilt are preserved.
 - **Corrected Z is about +1 g:** expected; tilt correction does not remove gravity.
+
+## Hardware-divider capture revision (December 2, 2026)
+
+Calibration now counts valid six-axis samples separately for each IMU. Empty FIFO
+statuses (0) are expected for independent clocks and are excluded from statistics;
+fault statuses (-1), sequence gaps and counter increases reject calibration.
+Each requested side must supply at least 95% of nominal 375 Hz over the baseline.
+Raw FIFO depths/read times are retained. A slow physical oscillator can fail this
+threshold; characterize the hardware rather than altering recorded timestamps.
+
+## Results window
+
+Each completed or interrupted baseline attempt emits one nonblocking report. It
+shows per-side count/read-rate estimate, coverage, acceleration means/gravity,
+gyro bias, axis standard deviations, fault rows and maximum FIFO depth, with the
+existing acceptance limits and all failure reasons. Both sides retain diagnostics
+when one fails. Continue only closes the report; current GPS/pose confirmation is
+still required. Retry obeys recording/readiness restrictions. The report can be
+reopened from Recording setup and never modifies saved raw counts.

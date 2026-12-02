@@ -2,7 +2,8 @@
 
 A local desktop GUI records two ICM-20649 IMUs and NEO-M8N GNSS through ESP32-S3 USB.
 It runs on Linux and Windows using Tkinter and pyserial. No route selection, terminal
-annotation commands, web server, map, account or internet connection is needed.
+annotation commands, web server, account or internet connection is needed for recording.
+An optional Location tab displays an online map when tiles are available.
 
 **Connect → calibrate → confirm IMU + GPS → Start Run → tap labels → Stop Run.**
 
@@ -55,11 +56,15 @@ Recheck these Tools settings before every upload: Arduino previously rebuilt wit
 CDC disabled, which left native USB application output blank. The independent USB
 disconnect/error -71 observed on Linux still requires cable/connector/power checks.
 
-Configure the NEO-M8N beforehand using u-center or the existing receiver setup tool:
-UART **38400 baud, 8N1**, NMEA RMC/GGA at **5 Hz** (200 ms measurement period, navigation
-rate 1), unnecessary sentences disabled. Save and power-cycle to verify persistence.
-Factory modules may still be at 9600 baud/1 Hz. The firmware does not configure GNSS.
-The GUI confirmation waits for fresh valid fixes; it does not calibrate coordinates.
+The team preconfigures and saves the NEO-M8N settings in u-center. The ESP32
+**only receives** GPS at **38400 baud, 8N1**, expecting **5 Hz RMC/GGA**. It sends
+no UBX commands, probes no other baud and changes no satellite settings. INFO says
+`gnss_mode: preconfigured-receive-only`; this does not certify receiver settings
+or a valid fix. See [GPS configuration](docs/gps-configuration.md) for verification.
+The laptop/ESP32 connection remains **921600 baud**, independently of GPS.
+
+This revision requires the matching laptop code: firmware protocol **schema 2**,
+`tracksense-capture-2`, and run manifest schema **3**. Old recordings are untouched.
 
 Use 3.3 V logic. Check whether your GNSS breakout actually accepts 5 V at VCC; a bare
 receiver is different. Start with laptop USB power. Do not combine external 5 V and
@@ -104,13 +109,51 @@ Direct launch: `python laptop/gui.py`. The old `python laptop/record.py` now lau
 the same GUI; its previous CLI arguments/session JSON workflow have been retired.
 For a different storage root: `python laptop/gui.py --output /path/to/datasets/runs`.
 
+## Test live sensors before recording
+
+1. Close Arduino Serial Monitor and the separate tester so the serial port is free.
+   Launch the GUI, select the ESP32 port and press **Connect**.
+2. The **Live Sensors** tab opens first. It shows separate left/right acceleration
+   (g) and rotation (degrees/s) values, four six-axis graphs and GPS coordinates.
+   No calibration or Start Run is needed; viewing alone creates no dataset run.
+3. Connect one or both IMUs before powering up. Keep connected sensors still: acceleration magnitude
+   should be about 1 g and rotation near zero. Gently tilt/rotate the left IMU,
+   then the right; only the corresponding panel should respond to that movement.
+4. Put the GPS antenna outdoors with a clear sky view. Wait for valid latitude,
+   longitude and speed, and compare coordinates with a known location. The team
+   must save the receiver settings beforehand; see its setup above. The optional
+   **Location** tab adds an online map. Loss of valid fixes clears current coordinates
+   within one second and marks any retained map position as last known.
+5. Press **Disconnect**: live values and coordinates should clear. Reconnect to
+   repeat. Power down before changing sensor wiring. The capture firmware
+   streams with either IMU initialized at boot. The missing channel has no values
+   or graph trace. Restart the ESP32 after adding a sensor; hot-plug discovery is not supported.
+6. Open **Recording setup** for baseline capture, report and confirmation.
+   Annotation buttons, Start/Stop, speed and activity feedback are shared across all
+   tabs, so you can inspect live impacts while labeling. Switching tabs keeps acquisition running.
+
+Single-IMU mode is for live testing; calibration and recording still require both IMUs.
+The serial protocol retains both channel slots and uses a zero validity flag for the
+missing IMU; the laptop converts those measurements to blanks, never valid zero readings.
+Firmware INFO `sensors_ready` means at least one sensor initialized and streaming is
+available; the GUI recording readiness still requires fresh valid rows from both.
+
+Each IMU display expires after 0.5 seconds without fresh samples. GPS display
+freshness is independent of IMU health; recording still requires both IMUs and GPS.
+Graphs retain full-rate six-axis samples for a rolling 10 seconds and redraw at up
+to 20 FPS. Pixel min/max rendering preserves narrow peaks. Hidden/minimized graphs
+stop display work; returning starts a fresh visible history. The bounded preview
+queue may show a gap if the GUI falls behind; it never removes recording samples.
+
 ## Use the GUI
 
 1. Connect the ESP32, select its serial port, and press **Connect**. Opening the port
    may reset the board. Wait for live readings from both IMUs.
 2. Follow [the calibration guide](docs/calibration.md). Park level, engine off,
    physically align/document forward axes and check the mounting attestation.
-   Press **Calibrate · 20 s**, keep still and wait for valid GPS latitude/longitude.
+   Press **Capture stationary baseline · 20 s**, keep still and review the automatic
+   results window. It reports both IMUs even if one fails; **View baseline report**
+   reopens it. Wait for valid GPS latitude/longitude before confirmation.
 3. Press **Confirm IMU + GPS** when enabled. It requires a stable baseline, unchanged
    stationary pose and five distinct valid GPS fixes at the configured output rate.
 4. Use the automatic name **Run 1**, **Run 2**, etc., or edit it. Notes are optional.
@@ -133,8 +176,8 @@ The passenger operates the GUI; the driver drives. Disable laptop sleep/USB susp
 secure the laptop and cable, and reserve battery/disk capacity. Allow several hundred
 MB per recording hour plus video; measure actual usage in a trial run.
 
-The preview displays the latest values at 5 Hz, independent of full-rate recording;
-it is not a spectrum or a substitute for inspecting high-rate impact signals.
+Numeric/status values refresh at 5 Hz; graphs consume full-rate samples through a
+separate bounded display path and draw at up to 20 FPS. This is not a spectrum.
 Stationary calibrated Z should be about +1 g. Calibration does not remove gravity.
 
 ## Where the data go
@@ -161,7 +204,7 @@ neither captures nor automatically aligns video.
 
 | File | Contents |
 |---|---|
-| `recording.csv` | Raw 12-channel dual-IMU counts, per-sensor/read-completion timestamps, status/counters, associated GPS ID/time/age/validity, coordinates and speed |
+| `recording.csv` | Independent six-axis IMU samples in up to 12 columns, FIFO depths, read timestamps, status/counters, associated GPS ID/time/age/validity, coordinates and speed |
 | `annotations.csv` | Point/start/end/undo actions, encounter/physical IDs, MCU marker times and associated GPS; append-only history |
 | `run.json` | Name/notes, unique identity, configuration, calibration snapshot, start/end GPS positions, quality, pending markers and final file hashes |
 | `raw/calibration.csv` | Original stationary samples used to calculate the saved profile |
@@ -171,15 +214,27 @@ neither captures nor automatically aligns video.
 | `raw/diagnostics.jsonl` | Errors, rejected records and annotation requests for recovery/audit |
 
 Device times are 64-bit microseconds since ESP32 boot; host/GNSS UTC are separate.
-Left/right reads are sequential, not simultaneous sensor conversions. Polling is
-nominally 375 Hz; internal nominal accel/gyro rates are 1125/1100 Hz with approximately
-50 Hz hardware low-pass filters. Counts convert to g with /1024 and degrees/s with
-/16.4, using the firmware scales saved in `run.json`.
+Both ICM-20649 accelerometers and gyros use **hardware divider 2**, nominally
+1125/(1+2) = **375 Hz**, with 50.4/51.2 Hz DLPFs, ±30 g and ±2000 dps.
+Counts convert to g with /1024 and degrees/s with /16.4. Datasheet register prose
+also rounds the gyro base to 1.1 kHz; its DLPF table specifies 1125 Hz. Actual
+part clocks differ: use the measured **left/right rates**, not an exact 375 Hz assumption.
 
-Each read checks sensor power state as well as I2C success. Asleep/reset/disabled
-sensors are flagged invalid, with their CSV channels left blank. The existing
-`rows_with_bus_error` quality counter includes these invalid sensor reads. Correct
-the cause and reconnect rather than silently restarting sensors during a run.
+The ESP32 drains each sensor FIFO independently. A transport row can contain a
+sample from either or both sensors; **row count is not per-IMU sample count**.
+`left_ok`/`right_ok` mean **1=new sample, 0=no sample, -1=channel fault**. Missing
+axes become CSV blanks. Never treat a blank as zero or forward-fill it for training.
+`left_fifo_bytes`/`right_fifo_bytes` preserve the byte counts before each read;
+12 bytes comprise accel XYZ followed by gyro XYZ. `left_us`/`right_us` timestamp
+FIFO read starts for valid samples, **not conversion times**. FIFO depth exposes
+buffered samples, so timestamps need latency review when backlog grows. Two values
+in one row are not proof of simultaneous conversion. Align streams in preprocessing.
+
+FIFO overflow, failed health checks or short I2C reads stop that channel until
+ESP32 restart. This preserves framing; there is no silent FIFO reset or invented
+replacement sample. `acquisition_faults`, sequence gaps and queue drops expose
+failures; the historical quality key `rows_with_bus_error` counts fault rows.
+Calibration requires enough actual samples from each side and rejects faults/gaps.
 
 The main table attaches the most recent RMC **received at or before** each left-IMU
 read. Age is explicit; after one second or an invalid fix, location/speed are blank
@@ -215,3 +270,33 @@ Run focused software checks with:
 
 GUI tests need a desktop/Tk and skip when unavailable. Hardware acceptance still
 requires the actual board, full cable lengths, GNSS antenna and installed mounts.
+
+## Activity feedback, maps and accidental disconnection
+
+The shared activity panel distinguishes **Requested** labels from **Logged** labels:
+Logged means the ESP32 returned its marker timestamp. It does not mean a machine
+learning model detected a pothole. The panel retains 500 lines; in smaller windows,
+it becomes a one-line status with **Open activity log**. Original annotation history
+and requests remain in the run files independently of that display.
+
+The Location tab uses native Tk PNG tiles; no additional Python package is required.
+Only the map needs internet. Tile/DNS failures hide the basemap, while coordinates,
+GPS-reported speed, graphs, labels and recording keep working. Retry manually after
+restoring internet. No tile requests start while Location is hidden. Visible tiles
+are cached for seven days under `~/.cache/TrackSense/tiles` (or Windows
+`%LOCALAPPDATA%/TrackSense/tiles`). Viewed tile areas are sent to OpenStreetMap;
+attribution is visible. There is no offline-area download feature.
+
+USB loss or stream timeout automatically closes an active run as failed/interrupted,
+without requiring Stop Run. Complete received records are flushed and hashed. The
+manifest records the last received sample time, open section and pending markers;
+any incomplete serial tail remains in `raw/serial.bin` and is counted in the manifest,
+not appended as a corrupt CSV row. An open section is retained for review; software
+does not fabricate an ESP32 end acknowledgement after the device disappears.
+Reconnect for a new baseline/run. Periodic flush/fsync and atomic manifest replacement
+run approximately once per second, plus finalization on detected disconnection.
+
+This cannot recover bytes never received from the ESP32, guarantee writes to a full/
+failing disk, or save all unflushed buffers after a forced process kill or power loss.
+Preserve the entire run folder on any finalization error. Run files are appended
+during acquisition, not held only in memory until Stop Run.

@@ -10,7 +10,7 @@ plain text, and the cited papers were not independently verified.
 
 - ESP32-S3-N16R8, two ICM-20649 IMUs, NEO-M8N position and Doppler speed.
 - Continuous raw logging with inference disabled during collection.
-- Nominal 375 Hz paired register reads, with separate sensor-read timestamps.
+- Hardware divider 2 for nominal 375 Hz IMU output, independent FIFO drains and read timestamps.
 - ±30 g accelerometer range, ±2000 degrees/s gyro range; raw count retention.
 - Passenger annotations with run/route and physical-condition identity, plus video.
 - Four classes: Normal Road, Pothole, Speed Bump, Bad Road Surface.
@@ -26,13 +26,13 @@ plain text, and the cited papers were not independently verified.
 | Most GNSS descriptions say 5 Hz, testing equipment paragraph says 10 Hz | Target 5 Hz, verify actual RMC rate, revise conflicting paper paragraph |
 | 100 kHz I2C vs 375 paired polls/s | Use 400 kHz per bus and verify cable integrity; two sequential 12-byte bursts require about 270 clock pulses/pair before software overhead, about 2.7 ms at 100 kHz vs a 2.667 ms budget |
 | “Synchronized” dual-IMU samples without shared conversion trigger | Timestamp sequential reads; state bounded skew and independent sensor clocks. True conversion synchronization needs additional hardware/timing work |
-| Polling rate can be mistaken for internal sensor output rate | Internal divider zero gives nominal accel 1125 Hz and gyro 1100 Hz; latest registers are polled at nominal 375 Hz. Metadata states both |
+| Polling rate can be mistaken for internal sensor output rate | Divider 2 sets nominal 375 Hz output; retain per-side sample counts/rates and FIFO depths. Transport rows have variable frequency |
 | Raw logging and preprocessing mixed in description | Preserve counts with documented hardware filters; apply calibration, axis transforms and common software preprocessing later |
 | Receiver solution time can be confused with UART reception time | Store both GNSS UTC and MCU reception time; characterize latency, no claim of PPS-level synchronization |
 | “100 windows/class/band” can be mistaken for 100 independent encounters | Keep physical-condition IDs and pass IDs; overlapping windows are correlated and must share a split |
 
 The minimum bench proof is two sensors initialized, stable stationary baselines,
-approximately 375 received paired rows/s without gaps over a sustained test, valid
+approximately 375 actual samples/s per IMU without drops/faults over a sustained test, valid
 5 Hz GNSS outdoors, and markers aligned against video. The long cable installation
 must pass the same check with the engine running. Do not infer any of these from
 compilation alone.

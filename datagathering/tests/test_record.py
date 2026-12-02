@@ -62,18 +62,38 @@ class CalibrationTests(unittest.TestCase):
             elif mode == 'bad_magnitude':
                 for row in rows: row[10] = 300
             elif mode == 'short': rows = rows[:100]
-            else: rows[100][4] = 0
+            else: rows[100][4] = -1
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 stationary_result(rows, DEVICE)
 
 
 class CaptureTests(unittest.TestCase):
-    def test_recorder_requires_capture_firmware_and_both_sensors(self):
+    def test_connection_requires_capture_firmware_and_an_initialized_sensor(self):
         validate_device(DEVICE)
-        for changes in ({'firmware': 'tracksense-viewer-1'},
+        for changes in ({'schema': 1, 'firmware': 'tracksense-capture-1'},
+                        {'firmware': 'tracksense-viewer-1'},
                         {'firmware': None}, {'sensors_ready': False}):
             with self.subTest(changes=changes), self.assertRaises(RuntimeError):
                 validate_device({**DEVICE, **changes})
+
+    def test_single_imu_preview_blanks_missing_channel_and_blocks_recording(self):
+        for missing in (4, 5):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                model = Capture(tmp)
+                model.ingest(('B,' + json.dumps(DEVICE)).encode(), now=1)
+                row = sample()
+                row[missing] = 0
+                model.ingest(wire_sample(row), now=1)
+                state = model.snapshot(1)
+                absent = missing - 4
+                self.assertIsNone(state['values'][absent])
+                self.assertEqual(state['values'][1-absent], [0., 0., 1., 0., 0., 0.])
+                start = 8 if missing == 4 else 14
+                self.assertEqual(model.last[start:start+6], ['']*6)
+                self.assertFalse(state['sensors_ready'])
+                with self.assertRaises(ValueError): model.begin_calibration(1)
+                with self.assertRaises(ValueError): model.start('single', '', 1)
+                self.assertFalse(list(Path(tmp).glob('run_*')))
 
     def test_both_imus_share_one_row_without_mixing_channels(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -175,6 +195,77 @@ class CaptureTests(unittest.TestCase):
         model.ingest(('B,'+json.dumps(DEVICE)).encode())
         with self.assertRaises(RuntimeError):
             model.ingest(('B,'+json.dumps({**DEVICE, 'boot_id': 'other'})).encode())
+
+
+class IndependentStreamTests(unittest.TestCase):
+    def alternating(self, count=15002):
+        rows = []
+        for i in range(count):
+            row = sample(i)
+            tick = 1_000_000 + i*1_000_000//750
+            row[1:4] = [tick, tick+100, tick+200]
+            row[4:6] = [int(i%2 == 0), int(i%2 == 1)]
+            row[20:22] = [12*row[4], 12*row[5]]
+            rows.append(parse_sample(wire_sample(row).decode()))
+        return rows
+
+    def test_independent_calibration_counts_real_samples_and_rejects_faults(self):
+        rows = self.alternating()
+        profile = stationary_result(rows, DEVICE)
+        self.assertEqual(profile['left']['sample_count'], 7501)
+        self.assertEqual(profile['right']['sample_count'], 7501)
+        rows[200][4] = -1
+        with self.assertRaisesRegex(ValueError, 'read failure'):
+            stationary_result(rows, DEVICE)
+
+    def test_empty_channel_keeps_preview_but_fault_and_staleness_clear_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Capture(tmp)
+            model.ingest(('B,'+json.dumps(DEVICE)).encode(), now=1)
+            rows = self.alternating(4)
+            for i, row in enumerate(rows):
+                # Re-encode missing counts as zero placeholders, as the firmware does.
+                wire = [0 if value == '' else value for value in row]
+                model.ingest(wire_sample(wire), now=1+i*.01)
+            self.assertTrue(model.sensor_ready(1.04))
+            self.assertTrue(all(v is not None for v in model.snapshot(1.04)['values']))
+            self.assertFalse(model.sensor_ready(2))
+            fault = sample(5, left_ok=-1)
+            model.ingest(wire_sample(fault), now=1.05)
+            self.assertIsNone(model.snapshot(1.05)['values'][0])
+            self.assertFalse(model.sensor_ready(1.05))
+
+    def test_async_recording_reports_channel_rates_and_omits_empty_axes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model, now = calibrated_capture(tmp)
+            model.confirm(now, attested=True)
+            model.start('Async', '', now)
+            for i, row in enumerate(self.alternating(1502)):
+                row[0] += 8000
+                row[1:4] = [t+30_000_000 for t in row[1:4]]
+                wire = [0 if value == '' else value for value in row]
+                model.ingest(wire_sample(wire), now=1.1+i/750)
+            q = model.run.quality()
+            self.assertEqual(q['left_samples'], 751)
+            self.assertEqual(q['right_samples'], 751)
+            self.assertAlmostEqual(q['left_observed_hz'], 375, places=2)
+            self.assertAlmostEqual(q['right_observed_hz'], 375, places=2)
+            self.assertEqual(q['rows_with_bus_error'], 0)
+            self.assertEqual(model.rejected, 0)
+            model.finish('complete', 'test')
+            with (Path(model.last_summary['path'])/'recording.csv').open() as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(rows[0]['right_ax_count'], '')
+            self.assertEqual(rows[1]['left_ax_count'], '')
+
+    def test_status_and_fifo_depth_validation(self):
+        for status, depth in ((-2,12), (2,12), (1,11), (1,8192)):
+            row = sample(); row[4] = status; row[20] = depth
+            with self.subTest(status=status, depth=depth), self.assertRaises(ValueError):
+                parse_sample(wire_sample(row).decode())
+        row = sample(); row[4:6] = [0, 0]
+        with self.assertRaisesRegex(ValueError, 'empty IMU record'):
+            parse_sample(wire_sample(row).decode())
 
 
 if __name__ == '__main__':

@@ -31,7 +31,7 @@ run ID, start/end UTC and firmware boot identity are retained in `run.json`.
 
 ## Bundled measurements
 
-`recording.csv` contains one paired-IMU row plus GPS context. Its 12 sensor columns
+`recording.csv` contains independent IMU samples batched into transport rows plus GPS context. Its 12 sensor columns
 remain raw counts even when the GUI displays corrected values. Failed I2C reads
 become empty sensor cells with status 0, never valid zero acceleration.
 
@@ -45,8 +45,7 @@ Invalid/stale observations leave speed/coordinates blank. Original epochs are in
 This deterministic association bundles the data for inspection while retaining the
 information needed for later time/latency alignment. It does not assert that the
 GPS solution was measured at the time its UART sentence was received. Two IMUs
-also have separate read times; neither axis conversions nor paired reads are
-claimed to be hardware-synchronized.
+also have separate FIFO-read times; transport rows are not synchronized conversions.
 
 ## Labels and repeated passes
 
@@ -87,3 +86,13 @@ run's saved calibration, review labels and derive both windowing methods from th
 same eligible source data. Each model input is 64×13 (12 inertial channels + speed).
 All traversals/windows from the same physical feature/control segment must share
 one training/validation/test partition. Version that future dataset separately.
+
+## Protocol 2 acquisition input
+
+Select `left_ok == 1` or `right_ok == 1` separately to recover each six-axis stream.
+Status 0 is absence in this transport row; -1 is a stopped channel. Keep FIFO depth,
+read time and sequence/drop/fault counters when reviewing continuity. Do not build
+128×13 model inputs directly by taking 128 CSV rows: transport row frequency varies.
+Use the reviewed alignment/resampling pipeline later for both spatial and time
+windows. Characterize FIFO service delay and GNSS solution-to-UART latency first;
+current timestamps are reception/read times, not shared conversion timestamps.

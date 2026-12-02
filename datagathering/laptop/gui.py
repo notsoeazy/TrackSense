@@ -1,147 +1,200 @@
-"""TrackSense desktop recorder for Linux and Windows; run with Python 3.11 or newer."""
+"""TrackSense recorder: display work is isolated from serial acquisition and run files."""
 from collections import deque
 import argparse
+import datetime
+import math
 from pathlib import Path
 import queue
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from capture import DEFAULT_OUTPUT, SerialWorker, next_run_number
+from location_map import LocationMap
+
+ANNOTATION_BUTTONS = (
+    ('[1] Pothole · point', 'pothole', ('1', 'KP_1')),
+    ('[2] Speed Bump · point', 'speed_bump', ('2', 'KP_2')),
+    ('[3] Normal Road · start', 'normal', ('3', 'KP_3')),
+    ('[4] Bad Road · start', 'bad_road', ('4', 'KP_4')),
+)
+TEXT_INPUT_CLASSES = ('Entry', 'TEntry', 'Text', 'TCombobox')
 
 
 class RecorderGUI:
     def __init__(self, root, output=DEFAULT_OUTPUT):
-        self.root = root
-        self.output = Path(output).resolve()
+        self.root, self.output = root, Path(output).resolve()
         self.worker = None
         self.latest = {}
-        self.closing = False
-        self.busy = False
-        self.traces = (deque(maxlen=150), deque(maxlen=150))
-        root.title('TrackSense · Data gathering')
-        root.geometry(f'980x{min(790, max(700, root.winfo_screenheight()-90))}')
+        self.closing = self.busy = False
+        self.traces = (deque(maxlen=5000), deque(maxlen=5000))
+        self.preview_epoch = None
+        self.preview_sequence = None
+        self.preview_visible = None
+        self.report = None
+        self.report_window = None
+        self.log_window = None
+        self.last_feedback = tk.StringVar(value="Ready")
+        root.title('TrackSense · Research recorder')
+        root.geometry(f'1180x{min(880, max(700, root.winfo_screenheight()-90))}')
         root.minsize(880, 700)
         root.protocol('WM_DELETE_WINDOW', self.close)
         style = ttk.Style(root)
         style.theme_use('clam')
         style.configure('TFrame', background='#f3f5f8')
         style.configure('TLabel', background='#f3f5f8', foreground='#19283b', font=('Segoe UI', 10))
-        style.configure('Title.TLabel', font=('Segoe UI', 22, 'bold'))
+        style.configure('Title.TLabel', font=('Segoe UI', 19, 'bold'))
+        style.configure('Speed.TLabel', font=('Segoe UI', 18, 'bold'), foreground='#185cbd')
         style.configure('Muted.TLabel', foreground='#536174')
-        style.configure('TButton', padding=(12, 6), font=('Segoe UI', 10))
+        style.configure('TButton', padding=(10, 5), font=('Segoe UI', 10))
         style.configure('Action.TButton', background='#185cbd', foreground='white')
-        style.map('Action.TButton', background=[('disabled', '#d7dce4'), ('active', '#124b9d')],
-                  foreground=[('disabled', '#657286')])
-        style.configure('Label.TButton', padding=(12, 10), font=('Segoe UI', 12, 'bold'))
+        style.map('Action.TButton', background=[('disabled', '#d7dce4'), ('active', '#124b9d')], foreground=[('disabled', '#657286')])
+        style.configure('Label.TButton', padding=(10, 8), font=('Segoe UI', 12, 'bold'))
+        style.configure('ActiveLabel.TButton', padding=(10, 8), font=('Segoe UI', 12, 'bold'), background='#185cbd', foreground='white')
+        style.map('ActiveLabel.TButton', background=[('disabled', '#d7dce4'), ('active', '#124b9d')], foreground=[('disabled', '#657286')])
         style.configure('TLabelframe', background='#f3f5f8')
-        style.configure('TLabelframe.Label', background='#f3f5f8', foreground='#263b54', font=('Segoe UI', 10, 'bold'))
+        style.configure('TLabelframe.Label', background='#f3f5f8', font=('Segoe UI', 10, 'bold'))
         style.configure('TCheckbutton', background='#f3f5f8', font=('Segoe UI', 10))
         self.port = tk.StringVar()
         self.name = tk.StringVar(value=f'Run {next_run_number(self.output)}')
-        self.notes = tk.StringVar()
-        self.condition = tk.StringVar()
+        self.notes, self.condition = tk.StringVar(), tk.StringVar()
         self.attested = tk.BooleanVar()
         self.connection_text = tk.StringVar(value='Disconnected')
         self.sensor_text = tk.StringVar(value='Left IMU: waiting     Right IMU: waiting')
-        self.gps_text = tk.StringVar(value='GPS: waiting for a valid fix · latitude — · longitude —')
-        self.calibration_text = tk.StringVar(value='Park level, engine off, and align both forward axes before calibrating.')
-        self.annotation_text = tk.StringVar(value='Start a run to add labels. Unmarked intervals remain unlabeled.')
+        self.gps_text = tk.StringVar(value='GPS: waiting · latitude — · longitude —')
+        self.speed_text = tk.StringVar(value='— km/h')
+        self.calibration_text = tk.StringVar(value='Capture a stationary baseline before recording.')
+        self.annotation_text = tk.StringVar(value='No active section · unmarked data remain unlabeled')
         self.quality_text = tk.StringVar(value='Not recording')
         self.status_text = tk.StringVar(value=f'Datasets: {self.output}')
-        self.left_text = tk.StringVar(value='No data')
-        self.right_text = tk.StringVar(value='No data')
+        self.left_text, self.right_text = tk.StringVar(value='Left: waiting'), tk.StringVar(value='Right: waiting')
+        self.preview_text = tk.StringVar(value='375 Hz nominal per IMU · full-rate plot samples · up to 20 FPS')
 
-        outer = ttk.Frame(root, padding=(20, 10))
+        outer = ttk.Frame(root, padding=(14, 8))
         outer.pack(fill='both', expand=True)
         outer.columnconfigure(0, weight=1)
-        ttk.Label(outer, text='TrackSense', style='Title.TLabel').grid(row=0, column=0, sticky='w')
-        ttk.Label(outer, text='Continuous USB recording · two IMUs + GNSS', style='Muted.TLabel').grid(row=1, column=0, sticky='w', pady=(0, 10))
+        outer.rowconfigure(3, weight=1)
+        heading = ttk.Frame(outer)
+        heading.grid(row=0, column=0, sticky='ew')
+        ttk.Label(heading, text='TrackSense', style='Title.TLabel').pack(side='left')
+        ttk.Label(heading, text='  Research recorder · original counts saved', style='Muted.TLabel').pack(side='left')
+        ttk.Label(heading, textvariable=self.speed_text, style='Speed.TLabel').pack(side='right')
         connection = ttk.Frame(outer)
-        connection.grid(row=2, column=0, sticky='ew')
-        ttk.Label(connection, text='Serial port').pack(side='left', padx=(0, 8))
-        self.ports = ttk.Combobox(connection, textvariable=self.port, width=32, state='readonly')
+        connection.grid(row=1, column=0, sticky='ew', pady=(4, 2))
+        ttk.Label(connection, text='Serial port').pack(side='left', padx=(0, 6))
+        self.ports = ttk.Combobox(connection, textvariable=self.port, width=26, state='readonly')
         self.ports.pack(side='left', padx=(0, 6))
         self.refresh_button = ttk.Button(connection, text='Refresh', command=self.refresh_ports)
         self.refresh_button.pack(side='left', padx=(0, 6))
         self.connect_button = ttk.Button(connection, text='Connect', command=self.connect)
         self.connect_button.pack(side='left')
         ttk.Label(connection, textvariable=self.connection_text, style='Muted.TLabel').pack(side='right')
+        ttk.Label(outer, textvariable=self.gps_text, style='Muted.TLabel').grid(row=2, column=0, sticky='w', pady=(2, 5))
+        self.tabs = ttk.Notebook(outer)
+        self.tabs.grid(row=3, column=0, sticky='nsew')
+        self.live_tab = ttk.Frame(self.tabs, padding=8)
+        recording_tab = ttk.Frame(self.tabs, padding=12)
+        self.location_tab = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(self.live_tab, text='Live Sensors')
+        self.tabs.add(recording_tab, text='Recording setup')
+        self.tabs.add(self.location_tab, text='Location')
+        self.live_tab.columnconfigure(0, weight=1)
+        self.live_tab.rowconfigure(2, weight=1)
+        ttk.Label(self.live_tab, textvariable=self.sensor_text).grid(row=0, column=0, sticky='w')
+        numeric = ttk.Frame(self.live_tab)
+        numeric.grid(row=1, column=0, sticky='ew', pady=(3, 4))
+        for i, text in enumerate((self.left_text, self.right_text)):
+            numeric.columnconfigure(i, weight=1)
+            ttk.Label(numeric, textvariable=text, font=('Consolas', 10)).grid(row=0, column=i, sticky='w')
+        plots = ttk.Frame(self.live_tab)
+        plots.grid(row=2, column=0, sticky='nsew')
+        self.canvases = []
+        for i, title in enumerate(('Left · acceleration (g)', 'Right · acceleration (g)',
+                                   'Left · gyro (°/s)', 'Right · gyro (°/s)')):
+            frame = ttk.LabelFrame(plots, text=title, padding=3)
+            frame.grid(row=i//2, column=i%2, sticky='nsew', padx=3, pady=2)
+            plots.columnconfigure(i%2, weight=1)
+            plots.rowconfigure(i//2, weight=1)
+            canvas = tk.Canvas(frame, height=70, background='white', highlightthickness=0)
+            canvas.pack(fill='both', expand=True)
+            canvas.bind('<Configure>', lambda _: self.render_graphs())
+            self.canvases.append(canvas)
+        ttk.Label(self.live_tab, textvariable=self.preview_text, style='Muted.TLabel').grid(row=3, column=0, sticky='w', pady=(3, 0))
 
-        setup = ttk.Frame(outer)
-        setup.grid(row=3, column=0, sticky='ew', pady=(10, 0))
-        setup.columnconfigure(3, weight=1)
-        ttk.Label(setup, text='Run name').grid(row=0, column=0, padx=(0, 8))
-        self.name_entry = ttk.Entry(setup, textvariable=self.name, width=22)
-        self.name_entry.grid(row=0, column=1, padx=(0, 16))
-        ttk.Label(setup, text='Notes (optional)').grid(row=0, column=2, padx=(0, 8))
-        self.notes_entry = ttk.Entry(setup, textvariable=self.notes)
-        self.notes_entry.grid(row=0, column=3, sticky='ew')
-
-        readiness = ttk.LabelFrame(outer, text='1  Check sensors and calibrate', padding=8)
-        readiness.grid(row=4, column=0, sticky='ew', pady=6)
-        readiness.columnconfigure(0, weight=1)
-        ttk.Label(readiness, textvariable=self.sensor_text).grid(row=0, column=0, sticky='w')
-        ttk.Label(readiness, textvariable=self.gps_text).grid(row=1, column=0, sticky='w', pady=(6, 6))
-        self.check = ttk.Checkbutton(readiness, variable=self.attested,
+        recording_tab.columnconfigure(1, weight=1)
+        ttk.Label(recording_tab, text='Run name').grid(row=0, column=0, sticky='w', pady=4)
+        self.name_entry = ttk.Entry(recording_tab, textvariable=self.name)
+        self.name_entry.grid(row=0, column=1, sticky='ew', pady=4)
+        ttk.Label(recording_tab, text='Notes (optional)').grid(row=1, column=0, sticky='w', padx=(0, 10))
+        self.notes_entry = ttk.Entry(recording_tab, textvariable=self.notes)
+        self.notes_entry.grid(row=1, column=1, sticky='ew', pady=4)
+        self.check = ttk.Checkbutton(recording_tab, variable=self.attested,
                                     text='Level ground · engine off · fixed mounts · forward axes aligned')
-        self.check.grid(row=2, column=0, sticky='w')
-        controls = ttk.Frame(readiness)
-        controls.grid(row=3, column=0, sticky='ew', pady=(8, 0))
-        self.calibrate_button = ttk.Button(controls, text='Calibrate · 20 s', command=self.calibrate)
+        self.check.grid(row=2, column=0, columnspan=2, sticky='w', pady=(12, 6))
+        controls = ttk.Frame(recording_tab)
+        controls.grid(row=3, column=0, columnspan=2, sticky='w')
+        self.calibrate_button = ttk.Button(controls, text='Capture stationary baseline · 20 s', command=self.calibrate)
         self.calibrate_button.pack(side='left', padx=(0, 8))
         self.confirm_button = ttk.Button(controls, text='Confirm IMU + GPS', command=self.confirm)
-        self.confirm_button.pack(side='left', padx=(0, 12))
-        ttk.Label(controls, textvariable=self.calibration_text, wraplength=495,
-                  style='Muted.TLabel').pack(side='left', fill='x', expand=True)
+        self.confirm_button.pack(side='left', padx=(0, 8))
+        self.report_button = ttk.Button(controls, text='View baseline report', command=self.show_report)
+        self.report_button.pack(side='left')
+        ttk.Label(recording_tab, textvariable=self.calibration_text, wraplength=800).grid(row=4, column=0, columnspan=2, sticky='w', pady=10)
+        ttk.Label(recording_tab, text='1  Capture baseline → review report → confirm IMU + GPS\n'
+                  '2  Start Run → view live signals and tap labels below\n'
+                  '3  Stop Run to finish normally. USB loss automatically saves an interrupted run.\n\n'
+                  'The preview uses the saved baseline after calibration. Original counts are always recorded.',
+                  style='Muted.TLabel', wraplength=800).grid(row=5, column=0, columnspan=2, sticky='nw')
+        self.map_view = LocationMap(self.location_tab)
+        self.map_view.pack(fill='both', expand=True)
 
-        preview = ttk.LabelFrame(outer, text='Live preview · acceleration in g; corrected after calibration; raw values saved', padding=8)
-        preview.grid(row=5, column=0, sticky='nsew')
-        outer.rowconfigure(5, weight=1)
-        preview.columnconfigure(0, weight=1)
-        preview.columnconfigure(1, weight=1)
-        preview.rowconfigure(1, weight=1)
-        ttk.Label(preview, textvariable=self.left_text).grid(row=0, column=0, sticky='w', padx=5)
-        ttk.Label(preview, textvariable=self.right_text).grid(row=0, column=1, sticky='w', padx=5)
-        self.canvases = []
-        for i in range(2):
-            canvas = tk.Canvas(preview, height=60, background='#ffffff', highlightthickness=0)
-            canvas.grid(row=1, column=i, sticky='nsew', padx=5, pady=(5, 0))
-            self.canvases.append(canvas)
-        ttk.Label(preview, text='X blue · Y green · Z orange · display sampled at 5 Hz; full-rate recording continues',
-                  style='Muted.TLabel').grid(row=2, column=0, columnspan=2, sticky='w', padx=5, pady=(5, 0))
-
-        labels = ttk.LabelFrame(outer, text='2  Tap to label while recording', padding=8)
-        labels.grid(row=6, column=0, sticky='ew', pady=6)
-        for i in range(4):
-            labels.columnconfigure(i, weight=1)
+        labels = ttk.LabelFrame(outer, text='Annotations · available while viewing any tab · Keys: 1–4, Space, Z (Esc/Enter exits text box)', padding=(8, 5))
+        labels.grid(row=4, column=0, sticky='ew', pady=(6, 4))
         self.label_buttons = []
-        for i, (text, label) in enumerate((('Pothole', 'pothole'), ('Speed Bump', 'speed_bump'),
-                                           ('Normal Road', 'normal'), ('Bad Road', 'bad_road'))):
-            button = ttk.Button(labels, text=text, style='Label.TButton',
-                                command=lambda value=label: self.annotate(value))
-            button.grid(row=0, column=i, sticky='ew', padx=(0 if i == 0 else 5, 0))
+        for i, (text, label, _) in enumerate(ANNOTATION_BUTTONS):
+            labels.columnconfigure(i, weight=1)
+            button = ttk.Button(labels, text=text, style='Label.TButton', command=lambda value=label: self.annotate(value))
+            button.grid(row=0, column=i, sticky='ew', padx=3)
             self.label_buttons.append(button)
         extras = ttk.Frame(labels)
-        extras.grid(row=1, column=0, columnspan=4, sticky='ew', pady=(8, 5))
-        self.end_button = ttk.Button(extras, text='End Section', command=lambda: self.annotate('end'))
+        extras.grid(row=1, column=0, columnspan=4, sticky='ew', pady=(4, 2))
+        self.end_button = ttk.Button(extras, text='[Space] End Section', command=lambda: self.annotate('end'))
         self.end_button.pack(side='left', padx=(0, 6))
-        self.undo_button = ttk.Button(extras, text='Undo Last Label', command=lambda: self.send('undo'))
-        self.undo_button.pack(side='left', padx=(0, 12))
-        ttk.Label(extras, text='Defect ID (optional)').pack(side='left', padx=(0, 6))
-        ttk.Entry(extras, textvariable=self.condition, width=18).pack(side='left')
-        ttk.Label(labels, textvariable=self.annotation_text, style='Muted.TLabel', wraplength=880).grid(row=2, column=0, columnspan=4, sticky='w')
-
+        self.undo_button = ttk.Button(extras, text='[Z] Undo Last Label', command=lambda: self.send('undo'))
+        self.undo_button.pack(side='left', padx=(0, 10))
+        ttk.Label(extras, text='Defect ID').pack(side='left', padx=(0, 4))
+        self.condition_entry = ttk.Entry(extras, textvariable=self.condition, width=12)
+        self.condition_entry.pack(side='left')
+        ttk.Label(extras, textvariable=self.annotation_text, style='Muted.TLabel').pack(side='left', padx=10)
         recording = ttk.Frame(outer)
-        recording.grid(row=7, column=0, sticky='ew')
+        recording.grid(row=5, column=0, sticky='ew', pady=(0, 4))
         self.start_button = ttk.Button(recording, text='Start Run', style='Action.TButton', command=self.start)
         self.start_button.pack(side='left', padx=(0, 8))
         self.stop_button = ttk.Button(recording, text='Stop Run', command=self.stop)
-        self.stop_button.pack(side='left', padx=(0, 12))
-        ttk.Label(recording, textvariable=self.quality_text, wraplength=650).pack(side='left')
-        ttk.Label(outer, textvariable=self.status_text, wraplength=900, style='Muted.TLabel').grid(row=8, column=0, sticky='w', pady=(10, 0))
+        self.stop_button.pack(side='left', padx=(0, 10))
+        self.quality_label = ttk.Label(recording, textvariable=self.quality_text, wraplength=800)
+        self.quality_label.pack(side='left', fill='x', expand=True)
+        log_frame = ttk.LabelFrame(outer, text='Activity · logged means device acknowledgement received', padding=3)
+        log_frame.grid(row=6, column=0, sticky='ew')
+        scrollbar = ttk.Scrollbar(log_frame)
+        scrollbar.pack(side='right', fill='y')
+        self.log_text = tk.Text(log_frame, height=3, font=('Consolas', 9), state='disabled',
+                                background='#172433', foreground='#e1eaf5', wrap='word', yscrollcommand=scrollbar.set)
+        self.log_text.pack(fill='both', expand=True)
+        self.compact_log = ttk.Frame(log_frame)
+        ttk.Button(self.compact_log, text='Open activity log', command=self.show_log).pack(side='right')
+        ttk.Label(self.compact_log, textvariable=self.last_feedback, wraplength=700).pack(side='left', fill='x', expand=True)
+        self.log_scrollbar = scrollbar
+        scrollbar.configure(command=self.log_text.yview)
+        ttk.Label(outer, textvariable=self.status_text, style='Muted.TLabel', wraplength=1000).grid(row=7, column=0, sticky='w', pady=(4, 0))
+        root.bind('<Configure>', lambda event: self.adapt_layout() if event.widget == root else None, add='+')
+        self.tabs.bind('<<NotebookTabChanged>>', lambda _: self.sync_visibility())
+        root.bind('<Unmap>', lambda event: self.sync_visibility() if event.widget == root else None, add='+')
+        root.bind('<Map>', lambda event: self.sync_visibility() if event.widget == root else None, add='+')
+        root.bind_all('<KeyPress>', self.on_keypress, add='+')
         self.refresh_ports()
         self.refresh_state()
-        root.after(100, self.poll)
+        self.log('Ready. Connect the ESP32; no internet is required for recording.')
+        root.after(50, self.poll)
 
     def refresh_ports(self):
         from serial.tools import list_ports
@@ -163,6 +216,9 @@ class RecorderGUI:
             messagebox.showinfo('Choose serial port', 'Connect the ESP32, refresh ports and choose its USB serial port.', parent=self.root)
             return
         self.latest = {}
+        self.report = None
+        self.preview_visible = None
+        self.map_view.clear()
         self.attested.set(False)
         for trace in self.traces:
             trace.clear()
@@ -177,6 +233,9 @@ class RecorderGUI:
 
     def calibrate(self):
         if self.attested.get():
+            self.report = None
+            if self.report_window and self.report_window.winfo_exists():
+                self.report_window.destroy()
             self.send('calibrate')
 
     def confirm(self):
@@ -195,6 +254,36 @@ class RecorderGUI:
 
     def annotate(self, label):
         self.send('annotate', label=label, condition=self.condition.get())
+
+    def on_keypress(self, event):
+        if event.widget.winfo_toplevel() != self.root:
+            return None
+        focused = self.root.focus_get()
+        if focused is not None and focused.winfo_class() in TEXT_INPUT_CLASSES:
+            if event.keysym in ('Escape', 'Return', 'KP_Enter'):
+                self.root.focus_set()
+                return 'break'
+            return None
+        # Ignore modified shortcuts (Ctrl/Alt/Meta).
+        if event.state & (0x0004 | 0x0008 | 0x0080):
+            return None
+        state = self.latest
+        if not (state.get('recording') and not state.get('stopping') and not self.busy):
+            return None
+        keysym = event.keysym
+        for _, label, keys in ANNOTATION_BUTTONS:
+            if keysym in keys:
+                self.annotate(label)
+                return 'break'
+        if keysym == 'space':
+            if state.get('active_section'):
+                self.annotate('end')
+            return 'break'
+        if keysym in ('z', 'Z'):
+            if state.get('undo_available'):
+                self.send('undo')
+            return 'break'
+        return None
 
     @staticmethod
     def enable(widget, enabled):
@@ -219,87 +308,308 @@ class RecorderGUI:
         self.enable(self.start_button, alive and stopped and state.get('confirmed') and
                     state.get('sensors_ready') and state.get('gps_ready'))
         self.enable(self.stop_button, labels)
-        for button in self.label_buttons:
+        active = state.get('active_section')
+        for i, button in enumerate(self.label_buttons):
             self.enable(button, labels)
+            button.configure(style='ActiveLabel.TButton' if active and
+                             active['label'] == ANNOTATION_BUTTONS[i][1]
+                             else 'Label.TButton')
         self.enable(self.end_button, labels and state.get('active_section'))
         self.enable(self.undo_button, labels and state.get('undo_available'))
+        self.enable(self.report_button, self.report is not None)
+
+    def log(self, message):
+        stamp = datetime.datetime.now().strftime('%H:%M:%S')
+        self.log_text.configure(state='normal')
+        self.log_text.insert('end', f'{stamp}  {message}\n')
+        self.last_feedback.set(f'{stamp}  {message}')
+        lines = int(self.log_text.index('end-1c').split('.')[0])
+        if lines > 500:
+            self.log_text.delete('1.0', f'{lines-500}.0')
+        self.log_text.see('end')
+        self.log_text.configure(state='disabled')
+        if self.log_window and self.log_window.winfo_exists():
+            self.log_window_text.configure(state='normal')
+            self.log_window_text.delete('1.0', 'end')
+            self.log_window_text.insert('end', self.log_text.get('1.0', 'end-1c'))
+            self.log_window_text.see('end')
+            self.log_window_text.configure(state='disabled')
+
+    def show_log(self):
+        if self.log_window and self.log_window.winfo_exists():
+            self.log_window.lift()
+            return
+        window = self.log_window = tk.Toplevel(self.root)
+        window.title('TrackSense activity log')
+        window.geometry('850x320')
+        bar = ttk.Scrollbar(window)
+        bar.pack(side='right', fill='y')
+        self.log_window_text = tk.Text(window, wrap='word', background='#172433', foreground='#e1eaf5', yscrollcommand=bar.set)
+        self.log_window_text.pack(fill='both', expand=True)
+        bar.configure(command=self.log_window_text.yview)
+        self.log_window_text.insert('end', self.log_text.get('1.0', 'end-1c'))
+        self.log_window_text.configure(state='disabled')
+
+    def adapt_layout(self):
+        compact = self.root.winfo_height() < 800
+        self.quality_label.configure(wraplength=max(400, self.root.winfo_width()-310))
+        if compact:
+            self.log_text.pack_forget()
+            self.log_scrollbar.pack_forget()
+            self.compact_log.pack(fill='x')
+        else:
+            self.compact_log.pack_forget()
+            self.log_scrollbar.pack(side='right', fill='y')
+            self.log_text.pack(fill='both', expand=True)
+
+    def sync_visibility(self):
+        visible = bool(self.root.winfo_viewable() and self.root.state() != 'iconic')
+        live = visible and self.tabs.select() == str(self.live_tab)
+        if live != self.preview_visible:
+            self.preview_visible = live
+            for trace in self.traces:
+                trace.clear()
+            self.preview_sequence = None
+            self.preview_epoch = None
+            self.send('preview', enabled=live)
+        map_active = visible and self.tabs.select() == str(self.location_tab)
+        if map_active != self.map_view.active.is_set():
+            self.map_view.set_active(map_active)
+
+    def show_report(self):
+        if not self.report:
+            return
+        if self.report_window and self.report_window.winfo_exists():
+            self.report_window.lift()
+            return
+        report = self.report
+        window = self.report_window = tk.Toplevel(self.root)
+        window.title('Stationary baseline report')
+        x = max(0, self.root.winfo_rootx()+(self.root.winfo_width()-830)//2)
+        y = max(0, self.root.winfo_rooty()+(self.root.winfo_height()-590)//2)
+        window.geometry(f'830x590+{x}+{y}')
+        window.transient(self.root)
+        content = ttk.Frame(window, padding=16)
+        content.pack(fill='both', expand=True)
+        outcome = 'BASELINE PASSED' if report['passed'] else 'BASELINE FAILED / INTERRUPTED'
+        ttk.Label(content, text=outcome, style='Title.TLabel').pack(anchor='w')
+        ttk.Label(content, text=f"Duration {report['duration_s']:.2f} s · gaps {report['sequence_gaps']} · "
+                  f"queue drops {report['queue_drops']} · acquisition faults {report['acquisition_faults']}").pack(anchor='w', pady=6)
+        ttk.Label(content, textvariable=self.gps_text, wraplength=780).pack(anchor='w', pady=(0, 4))
+        table = ttk.Treeview(content, columns=('left', 'right'), height=10)
+        table.heading('#0', text='Metric')
+        table.column('#0', width=220)
+        for side in ('left', 'right'):
+            table.heading(side, text=side.title()+' IMU')
+            table.column(side, width=260)
+        def vector(m, key):
+            return ' / '.join(f'{v:+.4f}' for v in m[key]) if key in m else 'Unavailable'
+        entries = [('Valid samples', lambda m: str(m['sample_count'])),
+                   ('Estimated read rate (Hz)', lambda m: f"{m['observed_hz']:.2f} Hz" if m['observed_hz'] else 'Unavailable'),
+                   ('Coverage vs nominal 375 Hz', lambda m: f"{m['coverage']:.1%}"),
+                   ('Acceleration mean XYZ (g)', lambda m: vector(m, 'accel_mean_g')),
+                   ('Gravity magnitude (g)', lambda m: f"{m['gravity_g']:.4f}" if 'gravity_g' in m else 'Unavailable'),
+                   ('Gyro bias XYZ (°/s)', lambda m: vector(m, 'gyro_bias_dps')),
+                   ('Acceleration std XYZ (g)', lambda m: vector(m, 'accel_std_g')),
+                   ('Gyro std XYZ (°/s)', lambda m: vector(m, 'gyro_std_dps')),
+                   ('Fault rows / max FIFO bytes', lambda m: f"{m['read_faults']} / {m['max_fifo_bytes']}")]
+        for title, formatter in entries:
+            table.insert('', 'end', text=title, values=[formatter(report.get(side, {})) for side in ('left', 'right')])
+        table.pack(fill='x', pady=6)
+        details = tk.Text(content, height=6, wrap='word', font=('Segoe UI', 10))
+        details.pack(fill='both', expand=True, pady=6)
+        limits = report['limits']
+        details.insert('end', ('Baseline accepted. GPS confirmation is a separate step.\n' if report['passed'] else '\n'.join(report['errors'])+'\n')+
+                       f"Limits: gravity {limits['gravity_min_g']}–{limits['gravity_max_g']} g; accel std ≤ {limits['accel_std_g']} g; "
+                       f"gyro std ≤ {limits['gyro_std_dps']} °/s; gyro bias ≤ {limits['gyro_bias_dps']} °/s; coverage ≥ {limits['minimum_coverage']:.0%}.\n"
+                       'Original counts remain unchanged. Baseline/profile are saved with each run. This does not calibrate GPS, yaw or accelerometer scale.')
+        details.configure(state='disabled')
+        buttons = ttk.Frame(content)
+        buttons.pack(fill='x')
+        ttk.Button(buttons, text='Continue' if report['passed'] else 'Close', command=window.destroy).pack(side='right')
+        def retry():
+            window.destroy()
+            self.tabs.select(1)
+            if str(self.calibrate_button['state']) == 'normal':
+                self.calibrate()
+        button = ttk.Button(buttons, text='Repeat baseline' if report['passed'] else 'Retry baseline', command=retry)
+        button.pack(side='right', padx=8)
+        self.enable(button, bool(self.worker and self.worker.is_alive() and self.latest.get('sensors_ready') and
+                                 not self.latest.get('recording') and self.attested.get()))
 
     def draw(self, values):
-        for i, (canvas, trace, text) in enumerate(zip(self.canvases, self.traces, (self.left_text, self.right_text))):
+        for i, text in enumerate((self.left_text, self.right_text)):
             current = values[i] if values else None
-            trace.append(current[:3] if current else None)
             side = 'Left' if i == 0 else 'Right'
             if current:
-                text.set(f'{side}: X {current[0]:+.3f}   Y {current[1]:+.3f}   Z {current[2]:+.3f} g')
+                text.set(f'{side} accel g: X {current[0]:+.3f} Y {current[1]:+.3f} Z {current[2]:+.3f}\n'
+                         f'Gyro °/s: X {current[3]:+.2f} Y {current[4]:+.2f} Z {current[5]:+.2f}')
             else:
                 text.set(f'{side}: waiting for valid data')
+        if values is None:
+            for trace in self.traces:
+                trace.clear()
+            self.render_graphs()
+
+    def accept_preview(self, batch):
+        if not self.preview_visible:
+            return
+        if batch['epoch'] != self.preview_epoch:
+            self.preview_epoch = batch['epoch']
+            self.preview_sequence = None
+            for trace in self.traces:
+                trace.clear()
+        for seq, lt, rt, left, right, lok, rok in batch['rows']:
+            if self.preview_sequence is not None and seq != self.preview_sequence+1:
+                for trace, tick in zip(self.traces, (lt, rt)):
+                    trace.append((tick/1e6, None))
+            self.preview_sequence = seq
+            for trace, tick, values, flag in zip(self.traces, (lt, rt), (left, right), (lok, rok)):
+                if flag == 0:
+                    continue
+                stamp = tick/1e6
+                if trace and stamp-trace[-1][0] > .02:
+                    trace.append((stamp, None))
+                trace.append((stamp, values if flag == 1 else None))
+        self.render_graphs()
+
+    def render_graphs(self):
+        if not self.preview_visible:
+            return
+        end = max((trace[-1][0] for trace in self.traces if trace), default=0.)
+        for trace in self.traces:
+            while trace and trace[0][0] < end-10:
+                trace.popleft()
+        for i, canvas in enumerate(self.canvases):
+            trace = self.traces[i%2]
+            offset = 0 if i < 2 else 3
             canvas.delete('all')
-            width, height = max(canvas.winfo_width(), 10), max(canvas.winfo_height(), 40)
-            canvas.create_line(0, height/2, width, height/2, fill='#e5eaf1')
-            scale = max(1.2, max((abs(x) for item in trace if item for x in item), default=1.2))
+            width, height = max(canvas.winfo_width(), 100), max(canvas.winfo_height(), 60)
+            left, top, pw, ph = 48, 17, max(width-60, 20), max(height-37, 15)
+            readings = [v for _, values in trace if values for v in values[offset:offset+3]]
+            lo, hi = min([0.]+readings), max([1. if offset == 0 else .1]+readings)
+            margin = max((hi-lo)*.1, .05)
+            lo, hi = lo-margin, hi+margin
+            for fraction in (0., .5, 1.):
+                y = top+fraction*ph
+                canvas.create_line(left, y, left+pw, y, fill='#e5eaf1')
+                canvas.create_text(left-4, y, text=f'{hi-fraction*(hi-lo):.2f}', anchor='e', fill='#536174', font=('Segoe UI', 8))
+                x = left+fraction*pw
+                canvas.create_text(x, height-8, text=f'{-10+10*fraction:.0f} s', fill='#536174', font=('Segoe UI', 8))
             for axis, color in enumerate(('#2368c4', '#228466', '#cb7621')):
-                segment = []
-                for n, item in enumerate(trace):
-                    if item is None:
-                        if len(segment) >= 4:
-                            canvas.create_line(*segment, fill=color, width=2)
-                        segment = []
-                    else:
-                        segment.extend((n*width/149, height/2-item[axis]*(height*.43)/scale))
-                if len(segment) >= 4:
-                    canvas.create_line(*segment, fill=color, width=2)
+                canvas.create_text(left+axis*46, 7, text='XYZ'[axis], fill=color, anchor='w', font=('Segoe UI', 8, 'bold'))
+                segment, bucket = [], []
+                last_pixel = None
+                def flush_bucket():
+                    if bucket:
+                        # Keep extrema in time order rather than averaging away impacts.
+                        chosen = sorted({min(range(len(bucket)), key=lambda k: bucket[k][1]),
+                                         max(range(len(bucket)), key=lambda k: bucket[k][1])})
+                        for k in chosen:
+                            x, value = bucket[k]
+                            segment.extend((left+x, top+(hi-value)/(hi-lo)*ph))
+                        bucket.clear()
+                def flush_segment():
+                    flush_bucket()
+                    if len(segment) >= 4:
+                        canvas.create_line(*segment, fill=color, width=1.5)
+                    elif segment:
+                        x, y = segment
+                        canvas.create_oval(x-1, y-1, x+1, y+1, fill=color, outline=color)
+                    segment.clear()
+                for stamp, values in trace:
+                    if values is None:
+                        flush_segment()
+                        last_pixel = None
+                        continue
+                    x = max(0, min(pw, (stamp-(end-10))/10*pw))
+                    pixel = int(x)
+                    if last_pixel is not None and pixel != last_pixel:
+                        flush_bucket()
+                    bucket.append((x, values[offset+axis]))
+                    last_pixel = pixel
+                flush_segment()
 
     def update_preview(self, state):
         self.sensor_text.set(f"Left IMU: {'live' if state.get('left_ok') else 'waiting/error'}     "
                              f"Right IMU: {'live' if state.get('right_ok') else 'waiting/error'}")
         gps = state.get('gps')
-        if gps and state.get('gps_ready'):
-            self.gps_text.set(f"GPS: valid · latitude {gps['lat']:.6f} · longitude {gps['lon']:.6f} · {gps['speed']:.1f} km/h")
+        if gps and state.get('gps_live'):
+            self.speed_text.set(f"{gps['speed']:.1f} km/h")
+            self.gps_text.set(f"GPS: valid · latitude {gps['lat']:.6f} · longitude {gps['lon']:.6f} · {gps['speed']:.1f} km/h"+
+                              (f" · received {state['gps_age_s']:.1f} s ago" if state.get('gps_age_s') is not None else ''))
         else:
+            self.speed_text.set('— km/h')
             self.gps_text.set('GPS: waiting / invalid / stale · latitude — · longitude —')
+        self.map_view.update_fix(gps, state.get('gps_live'))
+        self.preview_text.set('X blue · Y green · Z orange · 10 s history · nominal 375 Hz/IMU · up to 20 FPS · '+
+                              ('baseline corrected' if state.get('calibration_ready') else 'uncorrected')+' · original counts saved')
         message = state.get('calibration_message', 'Waiting for live data')
         if state.get('calibration_ready') and not state.get('confirmed'):
             message = state.get('confirmation_message', message)
         self.calibration_text.set(message)
         active = state.get('active_section')
-        self.annotation_text.set((f"Active section: {active['label']} · " if active else '') + state.get('last_annotation', ''))
+        if active:
+            start = active.get('start_device_us')
+            elapsed = max(0., ((state.get('device_us') or 0)-start)/1e6) if start is not None else None
+            self.annotation_text.set(f"Active: {active['label'].replace('_', ' ')} · "+
+                                     (f"{elapsed:.1f} s" if elapsed is not None else 'awaiting timestamp'))
+        else:
+            self.annotation_text.set('No active section · '+state.get('last_annotation', 'unmarked data remain unlabeled'))
         q = state.get('quality', {})
         if state.get('recording'):
-            self.quality_text.set(f"Recording · {q.get('duration_s', 0):.0f} s · {q.get('sample_rows', 0):,} samples · "
-                                  f"gaps {q.get('sequence_gaps', 0)} · IMU errors {q.get('rows_with_bus_error', 0)} · "
+            self.quality_text.set(f"REC · {q.get('duration_s', 0):.0f} s · {q.get('sample_rows', 0):,} rows · "
+                                  f"gaps {q.get('sequence_gaps', 0)} · drops {q.get('queue_drops_during_run', 0)} · IMU errors {q.get('rows_with_bus_error', 0)} · "
+                                  f"L/R {q.get('left_observed_hz') or 0:.1f}/{q.get('right_observed_hz') or 0:.1f} Hz · "
                                   f"GPS {q.get('sample_gps_coverage', 0):.0%}")
         elif not self.busy:
             self.quality_text.set('Ready to start' if state.get('confirmed') else 'Calibrate and confirm before starting')
-        values = state.get('values') if state.get('sensors_ready') else None
-        self.draw(values)
+        values = state.get('values')
+        self.draw([value if state.get(f'{side}_ok') else None
+                   for side, value in zip(('left', 'right'), values)] if values else None)
 
     def handle_event(self, event, value):
         if event == 'connected':
             self.connection_text.set(f'Connected · {value}')
+            self.log(f'Connected to {value}')
+        elif event == 'log':
+            self.log(value)
+        elif event == 'calibration_finished':
+            self.report = value
+            self.log('Baseline passed; review report and confirm GPS' if value['passed'] else 'Baseline failed: '+'; '.join(value['errors']))
+            self.show_report()
         elif event == 'started':
             self.busy = False
             self.status_text.set(f'Saving: {value}')
+            self.log(f'Recording started: {value}')
         elif event == 'finished':
             self.busy = False
             self.latest['recording'] = False
             q = value['quality']
             self.status_text.set(f"Saved {value['status']}: {value['path']}")
+            self.log(f"Saved {value['status']}: {q['sample_rows']} rows → {value['path']} · {value.get('reason', '')}")
             self.name.set(f'Run {next_run_number(self.output)}')
             self.condition.set('')
             if not self.closing:
                 messagebox.showinfo('Run saved', f"Status: {value['status']}\n"
-                                    f"Samples: {q['sample_rows']:,}\nGaps: {q['sequence_gaps']}\n"
+                                    f"Rows: {q['sample_rows']:,}\nGaps: {q['sequence_gaps']}\n"
+                                    f"L/R rate: {q.get('left_observed_hz') or 0:.1f}/{q.get('right_observed_hz') or 0:.1f} Hz\n"
                                     f"IMU error rows: {q['rows_with_bus_error']}\nGPS coverage: {q['sample_gps_coverage']:.1%}\n"
                                     f"Unacknowledged markers: {len(value['unacknowledged_markers'])}\n\n"
                                     f"{value['path']}\n\nReview annotations and quality before accepting for training.", parent=self.root)
         elif event in {'warning', 'error'}:
             self.busy = False
             self.status_text.set(str(value))
+            self.log(f'{event.upper()}: {value}')
             if not self.closing:
                 (messagebox.showerror if event == 'error' else messagebox.showwarning)('TrackSense', str(value), parent=self.root)
         elif event == 'disconnected':
             self.latest = {}
             self.busy = False
+            self.preview_visible = None
+            self.map_view.clear()
+            self.speed_text.set('— km/h')
+            self.log('Disconnected. Check the saved-run result above; reconnect requires a new baseline.')
             self.connection_text.set('Disconnected · recalibrate after reconnecting')
             self.sensor_text.set('Left IMU: disconnected     Right IMU: disconnected')
             self.gps_text.set('GPS: disconnected · latitude — · longitude —')
@@ -307,7 +617,12 @@ class RecorderGUI:
             self.draw(None)
 
     def poll(self):
+        self.sync_visibility()
         if self.worker:
+            try:
+                self.accept_preview(self.worker.preview_batches.get_nowait())
+            except queue.Empty:
+                pass
             try:
                 while True:
                     self.latest = self.worker.snapshots.get_nowait()
@@ -321,9 +636,10 @@ class RecorderGUI:
                 pass
         self.refresh_state()
         if self.closing and not (self.worker and self.worker.is_alive()):
+            self.map_view.close()
             self.root.destroy()
             return
-        self.root.after(100, self.poll)
+        self.root.after(50, self.poll)
 
     def close(self):
         if self.closing:

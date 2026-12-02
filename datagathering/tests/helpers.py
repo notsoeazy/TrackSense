@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).parents[1] / 'laptop'))
-DEVICE = {'schema': 1, 'firmware': 'tracksense-capture-1', 'boot_id': 'abc',
+DEVICE = {'schema': 2, 'firmware': 'tracksense-capture-2', 'boot_id': 'abc',
           'sensors_ready': True, 'poll_hz': 375, 'accel_lsb_per_g': 1024,
           'gyro_lsb_per_dps': 16.4}
 
@@ -18,7 +18,7 @@ def nmea(body):
 def sample(seq=0, left_ok=1, left=None, right=None):
     tick = 1_000_000 + seq*1_000_000//375
     return [seq, tick, tick+400, tick+800, left_ok, 1, 0, 0,
-            *(left or [0, 0, 1024, 0, 0, 0]), *(right or [0, 0, 1024, 0, 0, 0])]
+            *(left or [0, 0, 1024, 0, 0, 0]), *(right or [0, 0, 1024, 0, 0, 0]), 12, 12]
 
 
 def wire_sample(row):
