@@ -33,6 +33,9 @@ class RecorderGUI:
         self.report = None
         self.report_window = None
         self.log_window = None
+        self.gps_log_window = None
+        self.gps_log_window_text = None
+        self.last_gps_log_seq = 0
         self.flash_timers = {}
         self.condition_revision = 0
         self.next_annotation_req = 0
@@ -50,6 +53,7 @@ class RecorderGUI:
         style.configure('Speed.TLabel', font=('Segoe UI', 18, 'bold'), foreground='#185cbd')
         style.configure('Muted.TLabel', foreground='#536174')
         style.configure('TButton', padding=(10, 5), font=('Segoe UI', 10))
+        style.configure('Compact.TButton', padding=(8, 1), font=('Segoe UI', 9))
         style.configure('Action.TButton', background='#185cbd', foreground='white')
         style.map('Action.TButton', background=[('disabled', '#d7dce4'), ('active', '#124b9d')], foreground=[('disabled', '#657286')])
         style.configure('Label.TButton', padding=(10, 8), font=('Segoe UI', 12, 'bold'))
@@ -63,10 +67,12 @@ class RecorderGUI:
         self.notes, self.condition = tk.StringVar(), tk.StringVar()
         self.condition.trace_add('write', self._on_condition_change)
         self.auto_clear_id = tk.BooleanVar(value=True)
+        self.gps_log_paused = tk.BooleanVar(value=False)
         self.attested = tk.BooleanVar()
         self.connection_text = tk.StringVar(value='Disconnected')
         self.sensor_text = tk.StringVar(value='Left IMU: waiting     Right IMU: waiting')
         self.gps_text = tk.StringVar(value='GPS: waiting · latitude — · longitude —')
+        self.gps_log_status = tk.StringVar(value='Waiting for NMEA sentences from GPS module (38400 baud)…')
         self.speed_text = tk.StringVar(value='— km/h')
         self.calibration_text = tk.StringVar(value='Capture a stationary baseline before recording.')
         self.annotation_text = tk.StringVar(value='No active section · unmarked data remain unlabeled')
@@ -94,7 +100,11 @@ class RecorderGUI:
         self.connect_button = ttk.Button(connection, text='Connect', command=self.connect)
         self.connect_button.pack(side='left')
         ttk.Label(connection, textvariable=self.connection_text, style='Muted.TLabel').pack(side='right')
-        ttk.Label(outer, textvariable=self.gps_text, style='Muted.TLabel').grid(row=2, column=0, sticky='w', pady=(2, 5))
+        gps_bar = ttk.Frame(outer)
+        gps_bar.grid(row=2, column=0, sticky='ew', pady=(2, 5))
+        ttk.Label(gps_bar, textvariable=self.gps_text, style='Muted.TLabel').pack(side='left')
+        self.gps_log_button = ttk.Button(gps_bar, text='GPS Log', style='Compact.TButton', command=self.show_gps_log)
+        self.gps_log_button.pack(side='right')
         self.tabs = ttk.Notebook(outer)
         self.tabs.grid(row=3, column=0, sticky='nsew')
         self.live_tab = ttk.Frame(self.tabs, padding=8)
@@ -152,6 +162,23 @@ class RecorderGUI:
                   style='Muted.TLabel', wraplength=800).grid(row=5, column=0, columnspan=2, sticky='nw')
         self.map_view = LocationMap(self.location_tab)
         self.map_view.pack(fill='both', expand=True)
+        gps_log_frame = ttk.LabelFrame(self.location_tab, text='GPS module raw output (NMEA)', padding=4)
+        gps_log_frame.pack(fill='x', pady=(6, 0))
+        gps_header = ttk.Frame(gps_log_frame)
+        gps_header.pack(fill='x', pady=(0, 3))
+        ttk.Label(gps_header, textvariable=self.gps_log_status, style='Muted.TLabel').pack(side='left')
+        ttk.Button(gps_header, text='Pop out', style='Compact.TButton', command=self.show_gps_log).pack(side='right')
+        ttk.Button(gps_header, text='Clear', style='Compact.TButton', command=self.clear_gps_log).pack(side='right', padx=(0, 6))
+        ttk.Checkbutton(gps_header, text='Pause', variable=self.gps_log_paused).pack(side='right', padx=(0, 8))
+        gps_text_row = ttk.Frame(gps_log_frame)
+        gps_text_row.pack(fill='both', expand=True)
+        gps_scroll = ttk.Scrollbar(gps_text_row)
+        gps_scroll.pack(side='right', fill='y')
+        self.gps_log_text = tk.Text(gps_text_row, height=6, font=('Consolas', 9), state='disabled',
+                                    background='#172433', foreground='#c7f0d8', wrap='char',
+                                    yscrollcommand=gps_scroll.set)
+        self.gps_log_text.pack(fill='both', expand=True)
+        gps_scroll.configure(command=self.gps_log_text.yview)
 
         labels = ttk.LabelFrame(outer, text='Annotations · available while viewing any tab · Keys: 1–4, Space, Z (Esc/Enter exits text box)', padding=(8, 5))
         labels.grid(row=4, column=0, sticky='ew', pady=(6, 4))
@@ -230,6 +257,8 @@ class RecorderGUI:
         self.report = None
         self.preview_visible = None
         self.map_view.clear()
+        self.clear_gps_log(reset_seq=True)
+        self.gps_log_status.set('Connecting — waiting for NMEA sentences from GPS module (38400 baud)…')
         self.attested.set(False)
         for trace in self.traces:
             trace.clear()
@@ -418,6 +447,69 @@ class RecorderGUI:
         self.log_window_text.insert('end', self.log_text.get('1.0', 'end-1c'))
         self.log_window_text.configure(state='disabled')
 
+    def clear_gps_log(self, reset_seq=False):
+        if reset_seq:
+            self.last_gps_log_seq = 0
+        for widget in (self.gps_log_text, self.gps_log_window_text):
+            if widget is not None and widget.winfo_exists():
+                widget.configure(state='normal')
+                widget.delete('1.0', 'end')
+                widget.configure(state='disabled')
+
+    def show_gps_log(self):
+        if self.gps_log_window and self.gps_log_window.winfo_exists():
+            self.gps_log_window.lift()
+            return
+        window = self.gps_log_window = tk.Toplevel(self.root)
+        window.title('TrackSense GPS / NMEA log')
+        window.geometry('860x360')
+        header = ttk.Frame(window, padding=(8, 6))
+        header.pack(fill='x')
+        ttk.Label(header, textvariable=self.gps_log_status, style='Muted.TLabel').pack(side='left')
+        ttk.Button(header, text='Clear', style='Compact.TButton', command=self.clear_gps_log).pack(side='right')
+        ttk.Checkbutton(header, text='Pause', variable=self.gps_log_paused).pack(side='right', padx=(0, 8))
+        body = ttk.Frame(window, padding=(8, 0, 8, 8))
+        body.pack(fill='both', expand=True)
+        bar = ttk.Scrollbar(body)
+        bar.pack(side='right', fill='y')
+        self.gps_log_window_text = tk.Text(body, font=('Consolas', 9), wrap='char',
+                                           background='#172433', foreground='#c7f0d8', yscrollcommand=bar.set)
+        self.gps_log_window_text.pack(fill='both', expand=True)
+        bar.configure(command=self.gps_log_window_text.yview)
+        existing = self.gps_log_text.get('1.0', 'end-1c')
+        if existing:
+            self.gps_log_window_text.insert('end', existing + '\n')
+            self.gps_log_window_text.see('end')
+        self.gps_log_window_text.configure(state='disabled')
+
+    def update_gps_log(self, state):
+        nmea_count = state.get('gps_nmea_count', 0)
+        err_count = state.get('gps_error_count', 0)
+        sats = state.get('gps_satellites')
+        sat_part = f' · {sats} sats' if sats is not None else ''
+        if state.get('gps_live'):
+            self.gps_log_status.set(f'GPS fix active · {nmea_count} NMEA · {err_count} errors{sat_part}')
+        elif state.get('gps_rx_live'):
+            self.gps_log_status.set(f'Module detected (no fix yet) · {nmea_count} NMEA · {err_count} errors{sat_part}')
+        elif err_count and not nmea_count:
+            self.gps_log_status.set(f'Garbled GPS data ({err_count} errors) — check 38400 baud and TX→GPIO18')
+        elif nmea_count:
+            self.gps_log_status.set(f'GPS stream stale · {nmea_count} NMEA · {err_count} errors')
+        else:
+            self.gps_log_status.set('No NMEA sentences received yet — check GPS power, GND, TX→GPIO18, and 38400 baud')
+        entries = state.get('gps_log') or ()
+        new_lines = []
+        for seq, text in entries:
+            if seq > self.last_gps_log_seq:
+                self.last_gps_log_seq = seq
+                new_lines.append(text + '\n')
+        if not new_lines or self.gps_log_paused.get():
+            return
+        chunk = ''.join(new_lines)
+        self._append_log_widget(self.gps_log_text, chunk)
+        if self.gps_log_window and self.gps_log_window.winfo_exists():
+            self._append_log_widget(self.gps_log_window_text, chunk)
+
     def adapt_layout(self):
         compact = self.root.winfo_height() < 800
         self.quality_label.configure(wraplength=max(400, self.root.winfo_width()-310))
@@ -604,11 +696,22 @@ class RecorderGUI:
         gps = state.get('gps')
         if gps and state.get('gps_live'):
             self.speed_text.set(f"{gps['speed']:.1f} km/h")
-            self.gps_text.set(f"GPS: valid · latitude {gps['lat']:.6f} · longitude {gps['lon']:.6f} · {gps['speed']:.1f} km/h"+
+            sat_part = f" · {state['gps_satellites']} sats" if state.get('gps_satellites') is not None else ''
+            self.gps_text.set(f"GPS: valid · latitude {gps['lat']:.6f} · longitude {gps['lon']:.6f} · {gps['speed']:.1f} km/h{sat_part}"+
                               (f" · received {state['gps_age_s']:.1f} s ago" if state.get('gps_age_s') is not None else ''))
         else:
             self.speed_text.set('— km/h')
-            self.gps_text.set('GPS: waiting / invalid / stale · latitude — · longitude —')
+            nmea_count = state.get('gps_nmea_count', 0)
+            err_count = state.get('gps_error_count', 0)
+            sats = state.get('gps_satellites')
+            if state.get('gps_rx_live'):
+                sat_part = f" · {sats} sats" if sats is not None else ''
+                self.gps_text.set(f"GPS: module detected (no fix yet · {nmea_count} NMEA{sat_part}) · latitude — · longitude —")
+            elif err_count and not nmea_count:
+                self.gps_text.set(f"GPS: garbled data ({err_count} errors · check 38400 baud) · latitude — · longitude —")
+            else:
+                self.gps_text.set('GPS: waiting / invalid / stale · latitude — · longitude —')
+        self.update_gps_log(state)
         self.map_view.update_fix(gps, state.get('gps_live'))
         self.preview_text.set('X blue · Y green · Z orange · 10 s history · nominal 375 Hz/IMU · up to 20 FPS · '+
                               ('baseline corrected' if state.get('calibration_ready') else 'uncorrected')+' · original counts saved')
@@ -691,6 +794,7 @@ class RecorderGUI:
             self.connection_text.set('Disconnected · recalibrate after reconnecting')
             self.sensor_text.set('Left IMU: disconnected     Right IMU: disconnected')
             self.gps_text.set('GPS: disconnected · latitude — · longitude —')
+            self.gps_log_status.set('Disconnected. Connect to view live GPS NMEA output.')
             self.calibration_text.set('Reconnect and calibrate before the next run.')
             self.draw(None)
 

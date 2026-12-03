@@ -21,11 +21,11 @@ struct TwoWire {
   std::deque<uint8_t> rx, fifo;
   bool failed = false, shortFIFO = false, corruptDivider = false;
   int64_t next = 0;
-  int period = 2667, produced = 0;
+  int period = 2667, produced = 0, txOverheadUs = 0, timeoutMs = 0;
   bool running = false;
   explicit TwoWire(int = 0) { regs[0][6] = 1; regs[0][0] = 0xE1; }
   bool begin(int, int, uint32_t) { return true; }
-  void setTimeOut(int) {}
+  void setTimeOut(int ms) { timeoutMs = ms; }
   bool setClock(uint32_t hz) { assert(hz == 400000); return true; }
   void beginTransmission(uint8_t address) { assert(address==0x68 || address==0x69); tx.clear(); }
   size_t write(uint8_t v) { tx.push_back(v); return 1; }
@@ -70,7 +70,7 @@ struct TwoWire {
       for (size_t i=0; i<n; ++i) rx.push_back(regs[bank][reg+i]);
       if (bank==0 && reg==0x1B) regs[0][0x1B]=0;
     }
-    clock_us += ((3+n)*9*1000000+399999)/400000;
+    clock_us += txOverheadUs + ((3+n)*9*1000000+399999)/400000;
     return rx.size();
   }
   int available() { return rx.size(); }
@@ -147,8 +147,9 @@ int xQueueReceive(int, void* item, int) {
 }
 struct Finished {};
 int64_t endTime=0, stallAt=0;
-int stallUs=0;
+int stallUs=0, delayCalls=0;
 void vTaskDelay(int ticks) {
+  ++delayCalls;
   clock_us+=ticks*1000;
   queue.clear();
   if (stallAt && clock_us>=stallAt) { clock_us+=stallUs; stallAt=0; }

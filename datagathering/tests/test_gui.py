@@ -391,3 +391,72 @@ class GUISmokeTest(unittest.TestCase):
             for callback in root.tk.call('after', 'info'):
                 root.after_cancel(callback)
             root.destroy()
+
+    def test_gps_raw_nmea_log_and_detection_states(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('No graphical display available')
+
+        def nmea_line(tick, body):
+            cs = 0
+            for ch in body:
+                cs ^= ord(ch)
+            return f'N,{tick},${body}*{cs:02X}\n'.encode('ascii')
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app = RecorderGUI(root, tmp)
+                root.update()
+                model = Capture(tmp)
+                model.ingest(('B,' + json.dumps(DEVICE)).encode(), now=1.0)
+
+                # 1. Garbled NMEA from ESP32 (wrong baud rate) is surfaced immediately.
+                model.ingest(b'E,1000000,nmea_invalid_or_overflow\n', now=1.1)
+                app.update_preview(model.snapshot(1.1))
+                self.assertIn('garbled data', app.gps_text.get())
+                self.assertIn('nmea_invalid_or_overflow', app.gps_log_text.get('1.0', 'end'))
+
+                # 2. Valid NMEA without fix (void RMC + 0-sat GGA) proves GPS module is detected.
+                model.ingest(nmea_line(1200000, 'GNRMC,,V,,,,,,,,,,N'), now=1.2)
+                model.ingest(nmea_line(1205000, 'GNGGA,,,,,,0,00,99.99,,,,,,'), now=1.2)
+                app.update_preview(model.snapshot(1.2))
+                self.assertIn('module detected', app.gps_text.get())
+                self.assertIn('0 sats', app.gps_text.get())
+                self.assertIn('latitude —', app.gps_text.get())
+                log_body = app.gps_log_text.get('1.0', 'end')
+                self.assertIn('$GNRMC,,V,,,,,,,,,,N*', log_body)
+                self.assertIn('$GNGGA,,,,,,0,00,99.99,,,,,,*', log_body)
+
+                # 3. Pop-out GPS Log window inherits history and receives live incremental updates.
+                app.show_gps_log()
+                root.update()
+                self.assertTrue(app.gps_log_window.winfo_exists())
+                self.assertIn('$GNGGA', app.gps_log_window_text.get('1.0', 'end'))
+
+                # 4. Valid fix + GGA satellites update both status bar and pop-out log; bad checksum is tagged.
+                model.ingest(nmea_line(1400000, 'GNGGA,000001.00,1337.2000,N,12310.8000,E,1,07,1.1,10.0,M,,M,,'), now=1.4)
+                model.ingest(gps(1405000, valid=True, epoch=1), now=1.4)
+                model.ingest(b'N,1410000,$GNRMC,bad*00\n', now=1.4)
+                app.update_preview(model.snapshot(1.4))
+                self.assertIn('7 sats', app.gps_text.get())
+                self.assertIn('13.620000', app.gps_text.get())
+                self.assertIn('[BAD:', app.gps_log_window_text.get('1.0', 'end'))
+
+                # 5. Pause holds display; Clear empties both widgets cleanly.
+                app.gps_log_paused.set(True)
+                model.ingest(nmea_line(1600000, 'GNTXT,01,01,02,PAUSED_SENTENCE'), now=1.6)
+                app.update_preview(model.snapshot(1.6))
+                self.assertNotIn('PAUSED_SENTENCE', app.gps_log_text.get('1.0', 'end'))
+                app.gps_log_paused.set(False)
+                app.clear_gps_log()
+                self.assertEqual(app.gps_log_text.get('1.0', 'end-1c'), '')
+                self.assertEqual(app.gps_log_window_text.get('1.0', 'end-1c'), '')
+                model.ingest(nmea_line(1800000, 'GNTXT,01,01,02,RESUMED_OK'), now=1.8)
+                app.update_preview(model.snapshot(1.8))
+                self.assertIn('RESUMED_OK', app.gps_log_text.get('1.0', 'end'))
+                self.assertIn('RESUMED_OK', app.gps_log_window_text.get('1.0', 'end'))
+        finally:
+            for callback in root.tk.call('after', 'info'):
+                root.after_cancel(callback)
+            root.destroy()

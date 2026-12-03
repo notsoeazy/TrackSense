@@ -20,8 +20,7 @@ def coordinate(value, hemisphere, degree_digits):
     return (degrees + minutes / 60) * (-1 if hemisphere in ("S", "W") else 1)
 
 
-def parse_rmc(sentence):
-    """Return one RMC epoch; never carry a previous valid fix into an invalid one."""
+def _verify_nmea_fields(sentence):
     body, checksum = sentence.strip().rsplit("*", 1)
     if not body.startswith("$") or len(checksum) != 2:
         raise ValueError("missing NMEA checksum")
@@ -30,7 +29,24 @@ def parse_rmc(sentence):
         actual ^= ord(c)
     if actual != int(checksum, 16):
         raise ValueError("NMEA checksum mismatch")
-    f = body[1:].split(",")
+    return body[1:].split(",")
+
+
+def parse_gga(sentence):
+    """Return fix quality and satellite count from a valid GGA sentence, or None for other types."""
+    f = _verify_nmea_fields(sentence)
+    if f[0][2:] != "GGA":
+        return None
+    if len(f) < 8:
+        raise ValueError("malformed GGA")
+    quality = int(f[6]) if f[6] else None
+    satellites = int(f[7]) if f[7] else None
+    return {"quality": quality, "satellites": satellites}
+
+
+def parse_rmc(sentence):
+    """Return one RMC epoch; never carry a previous valid fix into an invalid one."""
+    f = _verify_nmea_fields(sentence)
     if f[0][2:] != "RMC":
         return None
     if len(f) < 10 or f[2] not in ("A", "V"):

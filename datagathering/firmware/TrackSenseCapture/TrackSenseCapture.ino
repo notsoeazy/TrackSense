@@ -14,7 +14,7 @@
 // USB-UART bridge: 921600 baud. See README for native USB CDC settings.
 constexpr uint32_t HOST_BAUD = 921600;
 constexpr uint32_t I2C_HZ = 400000;
-constexpr uint16_t I2C_TIMEOUT_MS = 2;
+constexpr uint16_t I2C_TIMEOUT_MS = 10;
 
 constexpr int LEFT_SDA_PIN = 8;
 constexpr int LEFT_SCL_PIN = 9;
@@ -22,7 +22,7 @@ constexpr uint8_t LEFT_ADDRESS = 0x68;  // AD0 low (default)
 
 constexpr int RIGHT_SDA_PIN = 10;
 constexpr int RIGHT_SCL_PIN = 11;
-constexpr uint8_t RIGHT_ADDRESS = 0x69;  // AD0 jumper high
+constexpr uint8_t RIGHT_ADDRESS = 0x68;  // AD0 low (default; independent I2C1 bus)
 
 constexpr int GNSS_UART = 2;
 constexpr int GNSS_RX_PIN = 18;  // ESP32 RX <- NEO-M8N TX
@@ -55,8 +55,8 @@ constexpr uint8_t IMU_DLPF_PRESET = 3;
 //   DS-000192 v1.1 Tables 15 & 17 nominal ODR = 1125 / (1 + div) Hz for both
 //   accel and gyro when DLPF is enabled (verify actual oscillator rate on
 //   hardware). Supported range: 2..255 (<= 375.0 Hz nominal). Dividers 0
-//   (1125 Hz) and 1 (562.5 Hz) are rejected at compile time because acquire()
-//   drains at most 1 FIFO frame per IMU per 1 ms RTOS tick.
+//   (1125 Hz) and 1 (562.5 Hz) are rejected at compile time because single-frame
+//   dual-IMU I2C reads (~1.95 ms/pair at 400 kHz) cap drain rate near ~512 Hz.
 constexpr uint8_t IMU_RATE_DIVIDER = 2;
 
 // =============================================================================
@@ -68,9 +68,9 @@ static_assert(IMU_GYRO_RANGE_SEL <= 3, "IMU_GYRO_RANGE_SEL must be 0..3");
 static_assert(IMU_DLPF_PRESET <= 6, "IMU_DLPF_PRESET must be 0..6");
 static_assert(
     IMU_RATE_DIVIDER >= MIN_SUPPORTED_RATE_DIVIDER,
-    "IMU_RATE_DIVIDER < 2 exceeds the 1-frame-per-1ms-tick acquire() drain "
-    "ceiling and will overflow the FIFO; redesign acquire() for multi-frame "
-    "bursts before using divider 0 or 1");
+    "IMU_RATE_DIVIDER < 2 exceeds the dual-IMU single-frame I2C drain ceiling "
+    "and will overflow the FIFO; redesign acquire() for multi-frame bursts "
+    "before using divider 0 or 1");
 static_assert(portTICK_PERIOD_MS == 1,
               "FIFO service requires a 1 ms RTOS tick");
 
@@ -332,7 +332,10 @@ int readIMU(TwoWire& bus, uint8_t address, int16_t values[6],
 }
 
 void acquire(void*) {
+  using namespace icm20649;
+  constexpr uint8_t MAX_BACKLOG_BURST = 8;
   uint64_t sequence = 0, faults = 0, dropped = 0;
+  uint8_t burst = 0;
   bool leftActive = leftReady, rightActive = rightReady;
   for (;;) {
     int16_t l[6] = {}, r[6] = {};
@@ -362,6 +365,14 @@ void acquire(void*) {
       if (xQueueSend(output, &line, 0) != pdTRUE) ++dropped;
     }
     // Service both FIFOs independently; never pair their sample indices/clocks.
+    // Yield 1 ms only once both active FIFOs are caught up (lb/rb were sampled
+    // before popping 1 frame, so < 2 frames means <= 11 bytes remain), or after
+    // a bounded backlog burst so Core 1 IDLE/loop tasks never starve.
+    const bool hasBacklog =
+        (leftActive && lb >= 2 * FIFO_FRAME_BYTES) ||
+        (rightActive && rb >= 2 * FIFO_FRAME_BYTES);
+    if (hasBacklog && ++burst < MAX_BACKLOG_BURST) continue;
+    burst = 0;
     vTaskDelay(1);
   }
 }

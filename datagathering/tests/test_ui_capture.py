@@ -60,6 +60,12 @@ class DisplayIntegrityTests(unittest.TestCase):
                     wait_for(lambda: worker.preview_batches.qsize() == 1)
                     time.sleep(.2)  # Deliberately never drain the GUI display queue.
                     self.assertEqual(worker.preview_batches.qsize(), 1)
+                    coalesced = worker.preview_batches.get_nowait()
+                    seqs = [r[0] for r in coalesced['rows']]
+                    self.assertGreater(len(seqs), 25)
+                    self.assertLessEqual(len(seqs), 1024)
+                    # Coalesced unread batches remain contiguous without artificial dashed gaps.
+                    self.assertEqual(seqs, list(range(seqs[0], seqs[0] + len(seqs))))
                     self.assertGreater(worker.model.last[0], 30)
                     worker.submit('preview', enabled=False)
                     wait_for(lambda: not worker.model.preview_enabled)

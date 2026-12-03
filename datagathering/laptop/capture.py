@@ -14,7 +14,7 @@ import time
 import uuid
 
 from calibration import CALIBRATION_SECONDS, corrected_values, stationary_result, stationary_report
-from telemetry import SAMPLE_FIELDS, parse_rmc, parse_sample, utc_now
+from telemetry import SAMPLE_FIELDS, parse_gga, parse_rmc, parse_sample, utc_now
 
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[1] / "datasets" / "runs"
 GPS_MAX_AGE_S = 1.0
@@ -234,6 +234,15 @@ class Capture:
         self.latest_side_host = [0., 0.]
         self.gps = deque(maxlen=256)
         self.gps_sequence = 0
+        self.gps_log = deque(maxlen=120)
+        self.gps_log_seq = 0
+        self.gps_nmea_count = 0
+        self.gps_error_count = 0
+        self.last_nmea_host = 0.
+        self.last_gps_error_host = 0.
+        self.gps_satellites = None
+        self.gps_fix_quality = None
+        self.last_gga_host = 0.
         self.recent = deque(maxlen=3200)
         self.baseline = []
         self.calibration = None
@@ -254,6 +263,10 @@ class Capture:
         self.rejected = 0
         self.last_annotation = "No labels yet"
         self.last_summary = None
+
+    def _append_gps_log(self, text):
+        self.gps_log_seq += 1
+        self.gps_log.append((self.gps_log_seq, text))
 
     def ingest(self, raw, now=None):
         now = time.monotonic() if now is None else now
@@ -307,7 +320,21 @@ class Capture:
                     raise ValueError("Negative GNSS timestamp")
                 if self.run:
                     self.run.files["raw/nmea.log"].write(f"{tick}\t{utc_now()}\t{sentence}\n")
-                rmc = parse_rmc(sentence)
+                try:
+                    rmc = parse_rmc(sentence)
+                    gga = parse_gga(sentence) if rmc is None else None
+                except ValueError as exc:
+                    self.gps_error_count += 1
+                    self.last_gps_error_host = now
+                    self._append_gps_log(f"{tick/1e6:8.3f}s  [BAD: {exc}] {sentence}")
+                    raise
+                self.gps_nmea_count += 1
+                self.last_nmea_host = now
+                self._append_gps_log(f"{tick/1e6:8.3f}s  {sentence}")
+                if gga is not None:
+                    self.gps_satellites = gga["satellites"]
+                    self.gps_fix_quality = gga["quality"]
+                    self.last_gga_host = now
                 if rmc is not None:
                     if self.gps and tick < self.gps[-1]["device_us"]:
                         raise RuntimeError("GNSS clock moved backwards; reconnect")
@@ -342,6 +369,13 @@ class Capture:
                         "request_id": request_id,
                     }))
                     self.notices.append(("log", self.last_annotation))
+            elif line.startswith("E,"):
+                if "nmea" in line.lower():
+                    self.gps_error_count += 1
+                    self.last_gps_error_host = now
+                    self._append_gps_log(f"[ESP32 ERR] {line}")
+                if self.run:
+                    self.run.event("device_message", line=line)
             elif line and self.run:
                 self.run.event("device_message", line=line)
         except (ValueError, KeyError, TypeError, UnicodeError) as exc:
@@ -555,6 +589,12 @@ class Capture:
                 "gps_ready": self.gps_ready(now),
                 "gps_live": bool(gps and gps["valid"] and gps["utc"] and
                                  now-gps["host_monotonic"] <= GPS_MAX_AGE_S),
+                "gps_rx_live": bool(self.gps_nmea_count and now-self.last_nmea_host <= 2.0),
+                "gps_nmea_count": self.gps_nmea_count,
+                "gps_error_count": self.gps_error_count,
+                "gps_satellites": self.gps_satellites if self.last_gga_host and now-self.last_gga_host <= 2.0 else None,
+                "gps_fix_quality": self.gps_fix_quality if self.last_gga_host and now-self.last_gga_host <= 2.0 else None,
+                "gps_log": list(self.gps_log),
                 "gps": copy.deepcopy(gps),
                 "gps_age_s": max(0., now-gps["host_monotonic"]) if gps else None,
                 "calibrating": self.calibrating,
@@ -668,7 +708,11 @@ class SerialWorker(threading.Thread):
                     if self.model.preview_enabled and now-last_preview >= .05:
                         batch = self.model.preview_batch()
                         try:
-                            self.preview_batches.get_nowait()
+                            previous = self.preview_batches.get_nowait()
+                            if previous["epoch"] == batch["epoch"]:
+                                # Coalesce unread preview batches (bounded to 1024 rows) so
+                                # >50 ms Tk redraws never create dashed gaps on the live plot.
+                                batch["rows"] = (previous["rows"] + batch["rows"])[-1024:]
                         except queue.Empty:
                             pass
                         self.preview_batches.put_nowait(batch)
