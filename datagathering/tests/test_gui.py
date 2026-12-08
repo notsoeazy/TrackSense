@@ -460,3 +460,178 @@ class GUISmokeTest(unittest.TestCase):
             for callback in root.tk.call('after', 'info'):
                 root.after_cancel(callback)
             root.destroy()
+
+    def test_single_imu_and_no_gps_override_workflow_via_gui(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('No graphical display available')
+
+        class SingleNoGpsPort(FirmwarePort):
+            def _row(self, seq=0):
+                row = sample(seq)
+                row[5] = 0
+                row[21] = 0
+                return row
+
+            def write(self, command):
+                self.commands.append(command)
+                if command == b'INFO\n':
+                    self.feed(('B,' + json.dumps(DEVICE) + '\n').encode() + wire_sample(self._row()) + b'\n')
+                elif command.startswith(b'MARK '):
+                    token = command.decode().strip().split()[1]
+                    self.feed(f'M,{token},{self.tick + 1000}\n'.encode())
+                return len(command)
+
+            def baseline(self):
+                lines = [wire_sample(self._row(seq)) for seq in range(1, 7502)]
+                self.seq = 7501
+                self.tick = self._row(self.seq)[1]
+                self.feed(b'\n'.join(lines) + b'\n')
+                self.live = True
+
+            def produce(self):
+                while not self.shutdown.wait(.0027):
+                    if not self.live:
+                        continue
+                    self.seq += 1
+                    row = self._row(self.seq)
+                    self.tick = row[1]
+                    self.feed(wire_sample(row) + b'\n')
+
+        fake = SingleNoGpsPort()
+        with tempfile.TemporaryDirectory() as tmp, patch('serial.Serial', return_value=fake), \
+                patch('tkinter.messagebox.showinfo'), patch('tkinter.messagebox.showwarning'), \
+                patch('tkinter.messagebox.showerror') as errors:
+            app = RecorderGUI(root, tmp)
+            try:
+                root.overrideredirect(True)
+                root.geometry('980x700+50+50')
+                root.update()
+                app.port.set('TEST')
+                app.connect_button.invoke()
+                wait_for(lambda: app.latest.get('left_ok'), pump=root.update)
+                # Strict mode by default blocks calibration & start with single IMU.
+                app.tabs.select(1)
+                app.attested.set(True)
+                app.refresh_state()
+                self.assertEqual(str(app.calibrate_button['state']), 'disabled')
+                self.assertEqual(str(app.start_button['state']), 'disabled')
+
+                # Enable single-IMU and no-GPS toggles.
+                app.allow_no_gps_check.invoke()
+                app.allow_partial_imu_check.invoke()
+                wait_for(lambda: str(app.calibrate_button['state']) == 'normal', pump=root.update)
+                app.calibrate_button.invoke()
+                wait_for(lambda: app.worker.model.calibrating, pump=root.update)
+                fake.baseline()
+                wait_for(lambda: str(app.confirm_button['state']) == 'normal', pump=root.update)
+                self.assertEqual(app.confirm_button['text'], 'Confirm IMU (no GPS)')
+                self.assertTrue(app.report['passed'])
+                self.assertEqual(app.report['sides'], ['left'])
+                self.assertTrue(app.report_window.winfo_exists())
+                app.report_window.destroy()
+
+                app.confirm_button.invoke()
+                wait_for(lambda: str(app.start_button['state']) == 'normal', pump=root.update)
+                self.assertIn('Left IMU only', app.quality_text.get())
+                self.assertIn('no GPS', app.quality_text.get())
+                app.start_button.invoke()
+                wait_for(lambda: app.latest.get('recording'), pump=root.update)
+                self.assertIn('LEFT ONLY', app.quality_text.get())
+                self.assertIn('NO GPS', app.quality_text.get())
+                app.stop_button.invoke()
+                wait_for(lambda: app.worker.model.last_summary is not None, pump=root.update)
+
+                manifest = json.loads((Path(tmp) / 'run_001' / 'run.json').read_text())
+                self.assertEqual(manifest['status'], 'complete')
+                self.assertEqual(manifest['active_imus_at_start'], ['left'])
+                self.assertFalse(manifest['gps_ready_at_start'])
+                self.assertTrue(manifest['calibrated_at_start'])
+                self.assertLess(app.stop_button.winfo_rooty() + app.stop_button.winfo_height(),
+                                root.winfo_rooty() + root.winfo_height())
+                errors.assert_not_called()
+            finally:
+                if app.worker and app.worker.is_alive():
+                    app.worker.submit('disconnect')
+                    app.worker.join(timeout=5)
+                fake.shutdown.set()
+                fake.producer.join(timeout=2)
+                for callback in root.tk.call('after', 'info'):
+                    root.after_cancel(callback)
+                root.destroy()
+
+    def test_uncalibrated_mobile_run_via_gui(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('No graphical display available')
+
+        class RightOnlyNoGpsPort(FirmwarePort):
+            def _row(self, seq=0):
+                row = sample(seq)
+                row[4] = 0
+                row[20] = 0
+                return row
+
+            def write(self, command):
+                self.commands.append(command)
+                if command == b'INFO\n':
+                    self.feed(('B,' + json.dumps(DEVICE) + '\n').encode() + wire_sample(self._row()) + b'\n')
+                    self.live = True
+                elif command.startswith(b'MARK '):
+                    token = command.decode().strip().split()[1]
+                    self.feed(f'M,{token},{self.tick + 1000}\n'.encode())
+                return len(command)
+
+            def produce(self):
+                while not self.shutdown.wait(.0027):
+                    if not self.live:
+                        continue
+                    self.seq += 1
+                    row = self._row(self.seq)
+                    self.tick = row[1]
+                    self.feed(wire_sample(row) + b'\n')
+
+        fake = RightOnlyNoGpsPort()
+        with tempfile.TemporaryDirectory() as tmp, patch('serial.Serial', return_value=fake), \
+                patch('tkinter.messagebox.showinfo'), patch('tkinter.messagebox.showwarning'), \
+                patch('tkinter.messagebox.showerror') as errors:
+            app = RecorderGUI(root, tmp)
+            try:
+                root.overrideredirect(True)
+                root.geometry('980x700+50+50')
+                root.update()
+                # Enable all three overrides before connecting to verify init sync.
+                app.allow_no_gps_check.invoke()
+                app.allow_partial_imu_check.invoke()
+                app.allow_uncalibrated_check.invoke()
+                app.port.set('TEST')
+                app.connect_button.invoke()
+                wait_for(lambda: str(app.start_button['state']) == 'normal', pump=root.update)
+                self.assertIn('uncalibrated', app.quality_text.get())
+                app.start_button.invoke()
+                wait_for(lambda: app.latest.get('recording'), pump=root.update)
+                self.assertIn('UNCALIBRATED', app.quality_text.get())
+                self.assertIn('RIGHT ONLY', app.quality_text.get())
+                # Override checkboxes must be locked while recording.
+                self.assertEqual(str(app.allow_uncalibrated_check['state']), 'disabled')
+                app.stop_button.invoke()
+                wait_for(lambda: app.worker.model.last_summary is not None, pump=root.update)
+
+                manifest = json.loads((Path(tmp) / 'run_001' / 'run.json').read_text())
+                self.assertEqual(manifest['status'], 'complete')
+                self.assertIsNone(manifest['calibration'])
+                self.assertFalse(manifest['calibrated_at_start'])
+                self.assertFalse(manifest['gps_ready_at_start'])
+                self.assertEqual(manifest['active_imus_at_start'], ['right'])
+                errors.assert_not_called()
+            finally:
+                if app.worker and app.worker.is_alive():
+                    app.worker.submit('disconnect')
+                    app.worker.join(timeout=5)
+                fake.shutdown.set()
+                fake.producer.join(timeout=2)
+                for callback in root.tk.call('after', 'info'):
+                    root.after_cancel(callback)
+                root.destroy()

@@ -268,5 +268,180 @@ class IndependentStreamTests(unittest.TestCase):
             parse_sample(wire_sample(row).decode())
 
 
+class RelaxedRecordingTests(unittest.TestCase):
+    def _single_imu_row(self, seq, present_side):
+        row = sample(seq)
+        if present_side == 'left':
+            row[5] = 0
+            row[21] = 0
+        else:
+            row[4] = 0
+            row[20] = 0
+        return row
+
+    def test_record_without_gps_and_late_gps_arrival(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Capture(tmp)
+            model.ingest(('B,' + json.dumps(DEVICE)).encode(), now=1)
+            model.ingest(wire_sample(sample(0)), now=1)
+            model.begin_calibration(1)
+            for seq in range(1, 7502):
+                row = sample(seq)
+                now = row[1] / 1e6
+                model.ingest(wire_sample(row), now)
+            self.assertIsNotNone(model.calibration)
+            self.assertFalse(model.can_confirm(now))
+            with self.assertRaises(ValueError):
+                model.confirm(now, attested=True)
+
+            model.set_options(allow_no_gps=True)
+            self.assertTrue(model.can_confirm(now))
+            model.confirm(now, attested=True)
+            self.assertTrue(model.confirmed)
+            self.assertFalse(model.calibration['gps_confirmed'])
+            self.assertIsNone(model.calibration['gps_at_confirmation'])
+            self.assertEqual(model.calibration['gps_confirmation_observations'], [])
+
+            model.start('Indoor bench', 'no gps', now)
+            path = model.run.path
+            row1 = sample(7502)
+            model.ingest(wire_sample(row1), now + .01)
+            # GPS locks mid-run and is automatically attached to subsequent rows.
+            row2 = sample(7503)
+            model.ingest(gps(row2[1] - 500, valid=True, epoch=10), now + .02)
+            model.ingest(wire_sample(row2), now + .02)
+            model.finish('complete', 'test')
+
+            manifest = json.loads((path / 'run.json').read_text())
+            self.assertEqual(manifest['status'], 'complete')
+            self.assertTrue(manifest['capture_options']['allow_no_gps'])
+            self.assertFalse(manifest['gps_ready_at_start'])
+            self.assertTrue(manifest['calibrated_at_start'])
+            self.assertEqual(manifest['active_imus_at_start'], ['left', 'right'])
+            self.assertEqual(manifest['sha256']['recording.csv'], file_hash(path / 'recording.csv'))
+            with (path / 'recording.csv').open(newline='') as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(rows[0]['gps_valid'], '0')
+            self.assertEqual(rows[0]['latitude'], '')
+            self.assertEqual(rows[1]['gps_valid'], '1')
+            self.assertAlmostEqual(float(rows[1]['latitude']), 13.62)
+
+            # Turning strict GPS back on invalidates GPS-less confirmation while keeping the baseline.
+            model.set_options(allow_no_gps=False)
+            self.assertFalse(model.confirmed)
+            self.assertIsNotNone(model.calibration)
+            with self.assertRaises(ValueError):
+                model.start('Strict again', '', now + .03)
+
+    def test_single_imu_left_and_right_calibration_and_recording(self):
+        for present in ('left', 'right'):
+            absent = 'right' if present == 'left' else 'left'
+            with self.subTest(present=present), tempfile.TemporaryDirectory() as tmp:
+                model = Capture(tmp, allow_partial_imu=True, allow_no_gps=True)
+                model.ingest(('B,' + json.dumps(DEVICE)).encode(), now=1)
+                model.ingest(wire_sample(self._single_imu_row(0, present)), now=1)
+                self.assertTrue(model.sensor_ready(1))
+                model.begin_calibration(1)
+                for seq in range(1, 7502):
+                    row = self._single_imu_row(seq, present)
+                    now = row[1] / 1e6
+                    model.ingest(wire_sample(row), now)
+                self.assertTrue(model.calibration_report['passed'])
+                self.assertEqual(model.calibration_report['sides'], [present])
+                self.assertEqual(model.calibration['calibrated_sides'], [present])
+                # corrected_values must not crash if a sample carries the uncalibrated side.
+                mixed = corrected_values(sample(7502), model.calibration, DEVICE)
+                self.assertIsNotNone(mixed[0])
+                self.assertIsNotNone(mixed[1])
+
+                model.confirm(now, attested=True)
+                model.start(f'{present} only', '', now)
+                path = model.run.path
+                model.ingest(wire_sample(self._single_imu_row(7502, present)), now + .01)
+                model.finish('complete', 'test')
+
+                manifest = json.loads((path / 'run.json').read_text())
+                self.assertEqual(manifest['active_imus_at_start'], [present])
+                self.assertTrue(manifest['calibrated_at_start'])
+                self.assertEqual(manifest['quality']['rows_with_bus_error'], 0)
+                with (path / 'recording.csv').open(newline='') as f:
+                    rows = list(csv.DictReader(f))
+                self.assertEqual(rows[0][f'{present}_az_count'], '1024')
+                self.assertEqual(rows[0][f'{absent}_az_count'], '')
+
+                model.set_options(allow_partial_imu=False)
+                self.assertFalse(model.confirmed)
+                with self.assertRaises(ValueError):
+                    model.start('Strict IMU', '', now + .02)
+
+    def test_mid_calibration_imu_fault_still_fails_in_partial_imu_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Capture(tmp, allow_partial_imu=True, allow_no_gps=True)
+            model.ingest(('B,' + json.dumps(DEVICE)).encode(), now=1)
+            model.ingest(wire_sample(sample(0)), now=1)
+            model.begin_calibration(1)
+            self.assertEqual(model.calibration_sides, ('left', 'right'))
+            for seq in range(1, 7502):
+                row = sample(seq)
+                if seq == 500:
+                    row[5] = -1
+                    row[7] = 1
+                elif seq > 500:
+                    row[5] = 0
+                    row[7] = 1
+                    row[21] = 0
+                now = row[1] / 1e6
+                model.ingest(wire_sample(row), now)
+            self.assertFalse(model.calibration_report['passed'])
+            self.assertIsNone(model.calibration)
+
+    def test_uncalibrated_recording_on_the_move_with_and_without_gps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Capture(tmp, allow_uncalibrated=True)
+            model.ingest(('B,' + json.dumps(DEVICE)).encode(), now=1)
+            row0 = sample(0)
+            now = row0[1] / 1e6
+            model.ingest(wire_sample(row0), now)
+            # Without allow_no_gps, a fresh GPS fix is still required even when uncalibrated.
+            with self.assertRaises(ValueError):
+                model.start('Moving no gps', '', now)
+            # Moving GPS fix (speed 20 knots > 2 km/h) satisfies non-stationary GPS readiness.
+            model.ingest(gps(row0[1] - 500, valid=True, epoch=1, speed='20.0'), now)
+            model.start('Moving with GPS', 'on the move', now)
+            path1 = model.run.path
+            model.ingest(wire_sample(sample(1)), now + .01)
+            model.finish('complete', 'test')
+            m1 = json.loads((path1 / 'run.json').read_text())
+            self.assertIsNone(m1['calibration'])
+            self.assertFalse(m1['calibrated_at_start'])
+            self.assertTrue(m1['gps_ready_at_start'])
+            self.assertTrue(m1['capture_options']['allow_uncalibrated'])
+            with (path1 / 'raw/calibration.csv').open(newline='') as f:
+                self.assertEqual(list(csv.DictReader(f)), [])
+
+        # All three overrides combined: single Right IMU, no GPS, no calibration.
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Capture(tmp, allow_no_gps=True, allow_partial_imu=True, allow_uncalibrated=True)
+            model.ingest(('B,' + json.dumps(DEVICE)).encode(), now=1)
+            row0 = self._single_imu_row(0, 'right')
+            now = row0[1] / 1e6
+            model.ingest(wire_sample(row0), now)
+            model.start('Quick single right', '', now)
+            path2 = model.run.path
+            model.ingest(wire_sample(self._single_imu_row(1, 'right')), now + .01)
+            model.finish('complete', 'test')
+            m2 = json.loads((path2 / 'run.json').read_text())
+            self.assertIsNone(m2['calibration'])
+            self.assertFalse(m2['calibrated_at_start'])
+            self.assertFalse(m2['gps_ready_at_start'])
+            self.assertEqual(m2['active_imus_at_start'], ['right'])
+            self.assertEqual(m2['sha256']['raw/calibration.csv'], file_hash(path2 / 'raw/calibration.csv'))
+            with (path2 / 'recording.csv').open(newline='') as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(rows[0]['left_az_count'], '')
+            self.assertEqual(rows[0]['right_az_count'], '1024')
+            self.assertEqual(rows[0]['gps_valid'], '0')
+
+
 if __name__ == '__main__':
     unittest.main()

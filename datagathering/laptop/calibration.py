@@ -43,8 +43,10 @@ def stationary_report(samples, device, minimum_seconds=CALIBRATION_SECONDS, *, s
     profile = {"method": "stationary-gravity-tilt-v1", "duration_s": duration,
                "sample_count": len(samples), "start_device_us": samples[0][1] if samples else None,
                "end_device_us": samples[-1][3] if samples else None, "limits": dict(LIMITS),
+               "calibrated_sides": list(sides),
                "heading_reference": "physical forward-axis alignment; yaw not measured"}
     report = {"duration_s": duration, "errors": errors, "limits": dict(LIMITS),
+              "sides": list(sides),
               "sequence_gaps": gaps, "queue_drops": counter_changes[0],
               "acquisition_faults": counter_changes[1], "profile": profile}
     for side in sides:
@@ -98,8 +100,12 @@ def corrected_values(sample, calibration, device):
         if ok != 1:
             values.append(None)
             continue
-        profile = calibration[side]
         accel = [x / device["accel_lsb_per_g"] for x in sample[offset:offset+3]]
+        profile = calibration.get(side) if calibration else None
+        if profile is None:
+            gyro = [x / device["gyro_lsb_per_dps"] for x in sample[offset+3:offset+6]]
+            values.append(accel + gyro)
+            continue
         gyro = [x / device["gyro_lsb_per_dps"] - b for x, b in
                 zip(sample[offset+3:offset+6], profile["gyro_bias_dps"])]
         values.append(rotate(profile["rotation_sensor_to_level"], accel) +

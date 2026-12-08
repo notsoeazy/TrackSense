@@ -52,7 +52,8 @@ def next_run_number(root):
 
 
 class RunWriter:
-    def __init__(self, root, name, notes, device, calibration, baseline):
+    def __init__(self, root, name, notes, device, calibration, baseline, *,
+                 capture_options=None, active_imus_at_start=None, gps_ready_at_start=None):
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
         number = next_run_number(root)
@@ -73,10 +74,20 @@ class RunWriter:
         self.side_last = [None, None]
         self.max_fifo_bytes = [0, 0]
         self.closed = False
+        options = dict(capture_options) if capture_options is not None else {
+            "allow_no_gps": False, "allow_partial_imu": False, "allow_uncalibrated": False,
+        }
         self.manifest = {"schema": 3, "run_id": uuid.uuid4().hex,
                          "name": name.strip() or f"Run {number}", "notes": notes,
                          "status": "recording", "started_host_utc": utc_now(),
                          "device": copy.deepcopy(device), "calibration": copy.deepcopy(calibration),
+                         "capture_options": options,
+                         "active_imus_at_start": (list(active_imus_at_start)
+                                                  if active_imus_at_start is not None
+                                                  else ["left", "right"]),
+                         "gps_ready_at_start": (True if gps_ready_at_start is None
+                                                else bool(gps_ready_at_start)),
+                         "calibrated_at_start": calibration is not None,
                          "gps_association": "latest RMC reception at or before left_us; max age 1 s",
                          "gps_start": None, "gps_end": None,
                          "requires_label_review": True,
@@ -226,8 +237,12 @@ class RunWriter:
 
 class Capture:
     """All state is owned by the acquisition thread, including calibration and disk I/O."""
-    def __init__(self, output=DEFAULT_OUTPUT):
+    def __init__(self, output=DEFAULT_OUTPUT, *, allow_no_gps=False,
+                 allow_partial_imu=False, allow_uncalibrated=False):
         self.output = Path(output)
+        self.allow_no_gps = bool(allow_no_gps)
+        self.allow_partial_imu = bool(allow_partial_imu)
+        self.allow_uncalibrated = bool(allow_uncalibrated)
         self.device = self.last = None
         self.last_sample_host = 0.
         self.latest_sides = [None, None]
@@ -247,6 +262,7 @@ class Capture:
         self.baseline = []
         self.calibration = None
         self.calibration_report = None
+        self.calibration_sides = ()
         self.preview_enabled = False
         self.preview_rows = deque(maxlen=1024)
         self.preview_epoch = 0
@@ -263,6 +279,24 @@ class Capture:
         self.rejected = 0
         self.last_annotation = "No labels yet"
         self.last_summary = None
+
+    def set_options(self, *, allow_no_gps=None, allow_partial_imu=None, allow_uncalibrated=None):
+        if self.run:
+            raise ValueError("Stop the run before changing recording requirements")
+        if self.calibrating:
+            raise ValueError("Wait for calibration to finish before changing recording requirements")
+        if allow_no_gps is not None:
+            self.allow_no_gps = bool(allow_no_gps)
+        if allow_partial_imu is not None:
+            self.allow_partial_imu = bool(allow_partial_imu)
+        if allow_uncalibrated is not None:
+            self.allow_uncalibrated = bool(allow_uncalibrated)
+        if not self.allow_no_gps and self.confirmed and not (self.calibration and self.calibration.get("gps_confirmed")):
+            self.confirmed = False
+            self.calibration_message = "IMU baseline ready. Waiting for GPS and confirmation."
+        if not self.allow_partial_imu and self.confirmed and len(self._calibrated_sides()) < 2:
+            self.confirmed = False
+            self.calibration_message = "Baseline only covers one IMU. Enable single-IMU mode or recalibrate both IMUs."
 
     def _append_gps_log(self, text):
         self.gps_log_seq += 1
@@ -302,11 +336,16 @@ class Capture:
                     self.calibration_message = f"Keep still: {elapsed:.1f}/{CALIBRATION_SECONDS:.0f} s"
                     if elapsed >= CALIBRATION_SECONDS:
                         self.calibrating = False
-                        self.calibration_report = stationary_report(self.baseline, self.device)
+                        sides = self.calibration_sides or ("left", "right")
+                        self.calibration_report = stationary_report(self.baseline, self.device, sides=sides)
                         if self.calibration_report["passed"]:
                             self.calibration = self.calibration_report["profile"]
                             self.calibration["captured_host_utc"] = utc_now()
-                            self.calibration_message = "IMU baseline ready. Waiting for GPS and confirmation."
+                            self.calibration_message = (
+                                "IMU baseline ready. Review report and confirm."
+                                if self.allow_no_gps else
+                                "IMU baseline ready. Waiting for GPS and confirmation."
+                            )
                         else:
                             self.calibration = None
                             self.calibration_message = self.calibration_report["errors"][0]+"; retry calibration."
@@ -396,9 +435,19 @@ class Capture:
                         observation["speed"] if valid else ""]
         return ["", "", "", 0, "", "", "", ""]
 
+    def active_sides(self, now):
+        if not self.device:
+            return ()
+        return tuple(side for i, side in enumerate(("left", "right"))
+                     if self.latest_sides[i] is not None and now-self.latest_side_host[i] <= 0.5)
+
+    def _calibrated_sides(self):
+        if not self.calibration:
+            return ()
+        return tuple(side for side in ("left", "right") if side in self.calibration)
+
     def sensor_ready(self, now):
-        return bool(self.device and all(self.latest_sides) and
-                    all(now-t <= 0.5 for t in self.latest_side_host))
+        return len(self.active_sides(now)) >= (1 if self.allow_partial_imu else 2)
 
     def gps_ready(self, now, stationary=False):
         if not self.gps or not self.sensor_ready(now):
@@ -419,17 +468,26 @@ class Capture:
     def confirmation_problem(self, now):
         if not self.calibration:
             return self.calibration_message
+        calibrated = self._calibrated_sides()
+        if not self.allow_partial_imu and len(calibrated) < 2:
+            return "Baseline only covers one IMU. Enable single-IMU mode or recalibrate both IMUs."
+        active = self.active_sides(now)
         if not self.sensor_ready(now):
-            return "Waiting for fresh readings from both IMUs."
-        if not self.gps_ready(now):
-            return "IMU baseline ready. Waiting for a fresh valid GPS fix outdoors."
-        if not self.gps_ready(now, stationary=True):
-            return "Waiting for five distinct stationary GPS fixes (5 Hz output; speed ≤ 2 km/h)."
+            return ("Waiting for fresh readings from at least one IMU."
+                    if self.allow_partial_imu else "Waiting for fresh readings from both IMUs.")
+        missing = [side for side in calibrated if side not in active]
+        if missing:
+            return f"Waiting for fresh readings from calibrated IMU ({', '.join(missing)})."
+        if not self.allow_no_gps:
+            if not self.gps_ready(now):
+                return "IMU baseline ready. Waiting for a fresh valid GPS fix outdoors."
+            if not self.gps_ready(now, stationary=True):
+                return "Waiting for five distinct stationary GPS fixes (5 Hz output; speed ≤ 2 km/h)."
         recent = [row for row in self.recent if row[1] >= self.last[1]-2_100_000]
         try:
-            check = stationary_result(recent, self.device, minimum_seconds=2)
+            check = stationary_result(recent, self.device, minimum_seconds=2, sides=calibrated)
             if not all(math.dist(check[side]["accel_mean_g"], self.calibration[side]["accel_mean_g"]) <= .03
-                       for side in ("left", "right")):
+                       for side in calibrated):
                 return "Pose changed after calibration. Return to the captured pose or recalibrate."
         except ValueError as exc:
             return str(exc)
@@ -441,17 +499,21 @@ class Capture:
     def begin_calibration(self, now):
         if self.run:
             raise ValueError("Stop the run before calibrating")
-        if not self.sensor_ready(now):
-            raise ValueError("Waiting for valid live data from both IMUs")
+        sides = self.active_sides(now)
+        if len(sides) < (1 if self.allow_partial_imu else 2):
+            raise ValueError("Waiting for valid live data from " +
+                             ("at least one IMU" if self.allow_partial_imu else "both IMUs"))
         self.baseline = []
         self.calibration = None
         self.calibration_report = None
+        self.calibration_sides = sides
         self.preview_rows.clear()
         self.preview_epoch += 1
         self.confirmed = False
         self.calibrating = True
-        self.notices.append(("log", "Stationary baseline started; keep still for 20 s"))
-        self.calibration_message = "Keep the vehicle still for 20 seconds."
+        side_note = "" if len(sides) == 2 else f" ({sides[0]} IMU only)"
+        self.notices.append(("log", f"Stationary baseline started{side_note}; keep still for 20 s"))
+        self.calibration_message = f"Keep the vehicle still for 20 seconds{side_note}."
 
     def confirm(self, now, attested=False):
         if attested is not True:
@@ -459,25 +521,83 @@ class Capture:
         problem = self.confirmation_problem(now)
         if problem:
             raise ValueError(problem)
+        gps_ok = self.gps_ready(now, stationary=True)
         self.confirmed = True
         self.calibration["confirmed_host_utc"] = utc_now()
-        self.calibration["gps_at_confirmation"] = {k: v for k, v in self.gps[-1].items() if k != "host_monotonic"}
-        self.calibration["gps_confirmation_observations"] = [
-            {k: v for k, v in observation.items() if k != "host_monotonic"}
-            for observation in list(self.gps)[-5:]]
-        self.calibration["gps_readiness_limits"] = {"max_age_s": GPS_MAX_AGE_S,
-                                                   "stationary_speed_kmh": STATIONARY_SPEED_KMH,
-                                                   "minimum_consecutive_fixes": 5}
+        self.calibration["gps_confirmed"] = bool(gps_ok)
+        if gps_ok:
+            self.calibration["gps_at_confirmation"] = {k: v for k, v in self.gps[-1].items() if k != "host_monotonic"}
+            self.calibration["gps_confirmation_observations"] = [
+                {k: v for k, v in observation.items() if k != "host_monotonic"}
+                for observation in list(self.gps)[-5:]]
+            self.calibration["gps_readiness_limits"] = {"max_age_s": GPS_MAX_AGE_S,
+                                                       "stationary_speed_kmh": STATIONARY_SPEED_KMH,
+                                                       "minimum_consecutive_fixes": 5}
+        else:
+            self.calibration["gps_at_confirmation"] = None
+            self.calibration["gps_confirmation_observations"] = []
+            self.calibration["gps_readiness_limits"] = None
         self.calibration["operator_attestation"] = "Level ground, fixed mounts and physically aligned forward axes"
-        self.calibration_message = "Calibration confirmed. Keep mounts unchanged."
-        self.notices.append(("log", "IMU baseline and GPS confirmed"))
+        sides = self._calibrated_sides()
+        side_note = "" if len(sides) == 2 else f" ({sides[0]} IMU only)"
+        gps_note = "" if gps_ok else " without GPS"
+        self.calibration_message = f"Calibration confirmed{side_note}{gps_note}. Keep mounts unchanged."
+        self.notices.append(("log", f"IMU baseline{' and GPS' if gps_ok else ''} confirmed{side_note}{gps_note}"))
+
+    def start_problem(self, now):
+        if self.run:
+            return "A run is already recording"
+        if self.calibrating:
+            return "Wait for calibration to finish before starting"
+        active = self.active_sides(now)
+        if not self.allow_partial_imu:
+            if len(active) < 2:
+                return "Wait for live data from both IMUs before starting"
+        elif not active:
+            return "Wait for live data from at least one IMU before starting"
+        calibrated = self._calibrated_sides()
+        if not self.allow_uncalibrated:
+            if not self.confirmed or not self.calibration:
+                return "Confirm calibration before starting"
+            if not self.allow_partial_imu and len(calibrated) < 2:
+                return "Both IMUs must be calibrated before starting"
+            if not all(side in calibrated for side in active):
+                return "Recalibrate so every live IMU has a baseline before starting"
+            if not self.allow_no_gps and not self.calibration.get("gps_confirmed", False):
+                return "Confirm calibration with GPS before starting"
+        if not self.allow_no_gps and not self.gps_ready(now):
+            return "Wait for a fresh GPS fix before starting"
+        return None
+
+    def _active_calibration_usable(self, active):
+        if not self.confirmed or not self.calibration:
+            return False
+        calibrated = self._calibrated_sides()
+        if not active or not all(side in calibrated for side in active):
+            return False
+        if not self.allow_no_gps and not self.calibration.get("gps_confirmed", False):
+            return False
+        return True
 
     def start(self, name, notes, now):
-        if self.run:
-            raise ValueError("A run is already recording")
-        if not self.confirmed or not self.sensor_ready(now) or not self.gps_ready(now):
-            raise ValueError("Confirm calibration and wait for a fresh GPS fix before starting")
-        self.run = RunWriter(self.output, name, notes, self.device, self.calibration, self.baseline)
+        problem = self.start_problem(now)
+        if problem:
+            raise ValueError(problem)
+        active = self.active_sides(now)
+        use_calibration = self._active_calibration_usable(active)
+        options = {
+            "allow_no_gps": self.allow_no_gps,
+            "allow_partial_imu": self.allow_partial_imu,
+            "allow_uncalibrated": self.allow_uncalibrated,
+        }
+        self.run = RunWriter(
+            self.output, name, notes, self.device,
+            self.calibration if use_calibration else None,
+            self.baseline if use_calibration else [],
+            capture_options=options,
+            active_imus_at_start=active,
+            gps_ready_at_start=self.gps_ready(now),
+        )
         for observation in self.gps:
             if observation["device_us"] >= self.last[1]-GPS_MAX_AGE_S*1e6:
                 self.run.gnss(observation)
@@ -571,7 +691,11 @@ class Capture:
 
     def snapshot(self, now):
         gps = self.gps[-1] if self.gps else None
+        active = self.active_sides(now)
+        calibrated = self._calibrated_sides()
         problem = self.confirmation_problem(now) if not self.confirmed and not self.run else None
+        start_problem = self.start_problem(now) if not self.run else None
+        gps_stationary = self.gps_ready(now, stationary=True)
         values = [None, None]
         for i, row in enumerate(self.latest_sides):
             if row is None or now-self.latest_side_host[i] > .5:
@@ -583,10 +707,18 @@ class Capture:
                 values[i] = ([v/self.device["accel_lsb_per_g"] for v in row[start:start+3]] +
                              [v/self.device["gyro_lsb_per_dps"] for v in row[start+3:start+6]])
         return {"device_ready": bool(self.device), "sensors_ready": self.sensor_ready(now),
+                "all_sensors_ready": len(active) == 2,
+                "active_sides": list(active),
+                "calibrated_sides": list(calibrated),
+                "allow_no_gps": self.allow_no_gps,
+                "allow_partial_imu": self.allow_partial_imu,
+                "allow_uncalibrated": self.allow_uncalibrated,
                 "device_us": self.last[3] if self.last else None,
                 "left_ok": values[0] is not None,
                 "right_ok": values[1] is not None,
                 "gps_ready": self.gps_ready(now),
+                "gps_stationary_ready": gps_stationary,
+                "gps_confirmed": bool(self.calibration and self.calibration.get("gps_confirmed")),
                 "gps_live": bool(gps and gps["valid"] and gps["utc"] and
                                  now-gps["host_monotonic"] <= GPS_MAX_AGE_S),
                 "gps_rx_live": bool(self.gps_nmea_count and now-self.last_nmea_host <= 2.0),
@@ -599,10 +731,18 @@ class Capture:
                 "gps_age_s": max(0., now-gps["host_monotonic"]) if gps else None,
                 "calibrating": self.calibrating,
                 "can_confirm": not self.confirmed and not self.run and problem is None,
-                "confirmation_message": problem or "IMU and GPS ready. Confirm calibration.",
+                "confirmation_message": problem or ("IMU and GPS ready. Confirm calibration."
+                                                    if gps_stationary else
+                                                    "IMU ready. Confirm calibration (without GPS)."),
                 "confirmed": self.confirmed, "calibration_message": self.calibration_message,
                 "calibration_ready": bool(self.calibration), "values": values,
+                "can_start": not self.run and start_problem is None,
+                "start_message": start_problem,
+                "will_use_calibration": self._active_calibration_usable(active),
                 "recording": bool(self.run), "path": str(self.run.path) if self.run else "",
+                "run_calibrated": self.run.manifest["calibrated_at_start"] if self.run else None,
+                "run_active_imus": list(self.run.manifest["active_imus_at_start"]) if self.run else [],
+                "run_gps_at_start": self.run.manifest["gps_ready_at_start"] if self.run else None,
                 "quality": self.run.quality() if self.run else {},
                 "pending": len(self.pending), "undo_available": bool(self.history),
                 "active_section": copy.deepcopy(self.active_section),
@@ -610,10 +750,13 @@ class Capture:
 
 
 class SerialWorker(threading.Thread):
-    def __init__(self, port, output=DEFAULT_OUTPUT):
+    def __init__(self, port, output=DEFAULT_OUTPUT, *, allow_no_gps=False,
+                 allow_partial_imu=False, allow_uncalibrated=False):
         super().__init__(daemon=True, name="tracksense-acquisition")
         self.port_name = port
-        self.model = Capture(output)
+        self.model = Capture(output, allow_no_gps=allow_no_gps,
+                             allow_partial_imu=allow_partial_imu,
+                             allow_uncalibrated=allow_uncalibrated)
         self.commands = queue.Queue()
         self.snapshots = queue.Queue(maxsize=1)
         self.events = queue.Queue()
@@ -630,7 +773,13 @@ class SerialWorker(threading.Thread):
             return
         if self.stop_deadline is not None and action not in {"disconnect", "stop"}:
             raise ValueError("Finishing the run; wait for pending markers")
-        if action == "calibrate":
+        if action == "options":
+            self.model.set_options(
+                allow_no_gps=details.get("allow_no_gps"),
+                allow_partial_imu=details.get("allow_partial_imu"),
+                allow_uncalibrated=details.get("allow_uncalibrated"),
+            )
+        elif action == "calibrate":
             self.model.begin_calibration(now)
         elif action == "confirm":
             self.model.confirm(now, attested=details.get("attested", False))
@@ -733,7 +882,8 @@ class SerialWorker(threading.Thread):
                 self.model.run.manifest["incomplete_serial_tail_bytes"] = len(buffer)
             if self.model.calibrating:
                 self.model.calibrating = False
-                report = stationary_report(self.model.baseline, self.model.device)
+                sides = self.model.calibration_sides or ("left", "right")
+                report = stationary_report(self.model.baseline, self.model.device, sides=sides)
                 report["passed"] = False
                 report["errors"].insert(0, f"Capture interrupted: {exc}")
                 self.model.calibration_report = report

@@ -132,11 +132,16 @@ For a different storage root: `python laptop/gui.py --output /path/to/datasets/r
    Annotation buttons, Start/Stop, speed and activity feedback are shared across all
    tabs, so you can inspect live impacts while labeling. Switching tabs keeps acquisition running.
 
-Single-IMU mode is for live testing; calibration and recording still require both IMUs.
+Single-IMU mode works for live testing, and optional overrides in **Recording setup**
+(`Allow without GPS`, `Allow single IMU`, and `Allow without calibration`) allow bench,
+indoor, degraded-hardware, or mobile runs when full prerequisites cannot be met. All
+three overrides are unchecked by default to protect standard road surveys, require at
+least one initialized IMU on the ESP32, and are recorded explicitly in `run.json`
+(`capture_options`, `active_imus_at_start`, `gps_ready_at_start`, `calibrated_at_start`).
 The serial protocol retains both channel slots and uses a zero validity flag for the
 missing IMU; the laptop converts those measurements to blanks, never valid zero readings.
 Firmware INFO `sensors_ready` means at least one sensor initialized and streaming is
-available; the GUI recording readiness still requires fresh valid rows from both.
+available.
 
 Each IMU display expires after 0.5 seconds without fresh samples. GPS display
 freshness is independent of IMU health; recording still requires both IMUs and GPS.

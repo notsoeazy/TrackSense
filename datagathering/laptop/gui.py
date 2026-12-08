@@ -69,6 +69,9 @@ class RecorderGUI:
         self.auto_clear_id = tk.BooleanVar(value=True)
         self.gps_log_paused = tk.BooleanVar(value=False)
         self.attested = tk.BooleanVar()
+        self.allow_no_gps = tk.BooleanVar(value=False)
+        self.allow_partial_imu = tk.BooleanVar(value=False)
+        self.allow_uncalibrated = tk.BooleanVar(value=False)
         self.connection_text = tk.StringVar(value='Disconnected')
         self.sensor_text = tk.StringVar(value='Left IMU: waiting     Right IMU: waiting')
         self.gps_text = tk.StringVar(value='GPS: waiting · latitude — · longitude —')
@@ -154,12 +157,23 @@ class RecorderGUI:
         self.confirm_button.pack(side='left', padx=(0, 8))
         self.report_button = ttk.Button(controls, text='View baseline report', command=self.show_report)
         self.report_button.pack(side='left')
-        ttk.Label(recording_tab, textvariable=self.calibration_text, wraplength=800).grid(row=4, column=0, columnspan=2, sticky='w', pady=10)
-        ttk.Label(recording_tab, text='1  Capture baseline → review report → confirm IMU + GPS\n'
+        overrides = ttk.LabelFrame(recording_tab, text='Recording overrides (optional · flagged in run.json)', padding=(8, 4))
+        overrides.grid(row=4, column=0, columnspan=2, sticky='ew', pady=(10, 4))
+        self.allow_no_gps_check = ttk.Checkbutton(
+            overrides, variable=self.allow_no_gps, text='Allow without GPS', command=self.sync_options)
+        self.allow_no_gps_check.pack(side='left', padx=(0, 14))
+        self.allow_partial_imu_check = ttk.Checkbutton(
+            overrides, variable=self.allow_partial_imu, text='Allow single IMU', command=self.sync_options)
+        self.allow_partial_imu_check.pack(side='left', padx=(0, 14))
+        self.allow_uncalibrated_check = ttk.Checkbutton(
+            overrides, variable=self.allow_uncalibrated, text='Allow without calibration', command=self.sync_options)
+        self.allow_uncalibrated_check.pack(side='left')
+        ttk.Label(recording_tab, textvariable=self.calibration_text, wraplength=800).grid(row=5, column=0, columnspan=2, sticky='w', pady=8)
+        ttk.Label(recording_tab, text='1  Capture baseline → review report → confirm IMU + GPS (or enable overrides above for bench/mobile runs)\n'
                   '2  Start Run → view live signals and tap labels below\n'
                   '3  Stop Run to finish normally. USB loss automatically saves an interrupted run.\n\n'
                   'The preview uses the saved baseline after calibration. Original counts are always recorded.',
-                  style='Muted.TLabel', wraplength=800).grid(row=5, column=0, columnspan=2, sticky='nw')
+                  style='Muted.TLabel', wraplength=800).grid(row=6, column=0, columnspan=2, sticky='nw')
         self.map_view = LocationMap(self.location_tab)
         self.map_view.pack(fill='both', expand=True)
         gps_log_frame = ttk.LabelFrame(self.location_tab, text='GPS module raw output (NMEA)', padding=4)
@@ -262,9 +276,21 @@ class RecorderGUI:
         self.attested.set(False)
         for trace in self.traces:
             trace.clear()
-        self.worker = SerialWorker(self.port.get(), self.output)
+        self.worker = SerialWorker(
+            self.port.get(), self.output,
+            allow_no_gps=self.allow_no_gps.get(),
+            allow_partial_imu=self.allow_partial_imu.get(),
+            allow_uncalibrated=self.allow_uncalibrated.get(),
+        )
         self.worker.start()
         self.connection_text.set('Connecting…')
+        self.refresh_state()
+
+    def sync_options(self):
+        self.send('options',
+                  allow_no_gps=self.allow_no_gps.get(),
+                  allow_partial_imu=self.allow_partial_imu.get(),
+                  allow_uncalibrated=self.allow_uncalibrated.get())
         self.refresh_state()
 
     def send(self, action, **details):
@@ -396,11 +422,17 @@ class RecorderGUI:
         self.enable(self.name_entry, stopped)
         self.enable(self.notes_entry, stopped)
         self.enable(self.check, stopped and not state.get('calibrating'))
+        self.enable(self.allow_no_gps_check, stopped and not state.get('calibrating'))
+        self.enable(self.allow_partial_imu_check, stopped and not state.get('calibrating'))
+        self.enable(self.allow_uncalibrated_check, stopped and not state.get('calibrating'))
         self.enable(self.calibrate_button, alive and stopped and state.get('sensors_ready') and
                     self.attested.get() and not state.get('calibrating'))
+        confirm_label = ('Confirm IMU + GPS'
+                         if (not self.allow_no_gps.get() or state.get('gps_stationary_ready'))
+                         else 'Confirm IMU (no GPS)')
+        self.confirm_button.configure(text=confirm_label)
         self.enable(self.confirm_button, alive and stopped and state.get('can_confirm') and self.attested.get())
-        self.enable(self.start_button, alive and stopped and state.get('confirmed') and
-                    state.get('sensors_ready') and state.get('gps_ready'))
+        self.enable(self.start_button, alive and stopped and state.get('can_start'))
         self.enable(self.stop_button, labels)
         if not labels and self.flash_timers:
             self.clear_flashes()
@@ -562,6 +594,7 @@ class RecorderGUI:
         for side in ('left', 'right'):
             table.heading(side, text=side.title()+' IMU')
             table.column(side, width=260)
+        calibrated_sides = set(report.get('sides', ('left', 'right')))
         def vector(m, key):
             return ' / '.join(f'{v:+.4f}' for v in m[key]) if key in m else 'Unavailable'
         entries = [('Valid samples', lambda m: str(m['sample_count'])),
@@ -573,13 +606,24 @@ class RecorderGUI:
                    ('Acceleration std XYZ (g)', lambda m: vector(m, 'accel_std_g')),
                    ('Gyro std XYZ (°/s)', lambda m: vector(m, 'gyro_std_dps')),
                    ('Fault rows / max FIFO bytes', lambda m: f"{m['read_faults']} / {m['max_fifo_bytes']}")]
-        for title, formatter in entries:
-            table.insert('', 'end', text=title, values=[formatter(report.get(side, {})) for side in ('left', 'right')])
+        for idx, (title, formatter) in enumerate(entries):
+            row_values = [
+                formatter(report.get(side, {})) if side in calibrated_sides
+                else ('Not present (skipped)' if idx == 0 else '—')
+                for side in ('left', 'right')
+            ]
+            table.insert('', 'end', text=title, values=row_values)
         table.pack(fill='x', pady=6)
         details = tk.Text(content, height=6, wrap='word', font=('Segoe UI', 10))
         details.pack(fill='both', expand=True, pady=6)
         limits = report['limits']
-        details.insert('end', ('Baseline accepted. GPS confirmation is a separate step.\n' if report['passed'] else '\n'.join(report['errors'])+'\n')+
+        if report['passed']:
+            side_summary = '' if len(calibrated_sides) == 2 else f" ({', '.join(sorted(calibrated_sides))} IMU only)"
+            gps_note = 'GPS confirmation is optional while Allow without GPS is enabled.' if self.allow_no_gps.get() else 'GPS confirmation is a separate step.'
+            lead = f'Baseline accepted{side_summary}. {gps_note}\n'
+        else:
+            lead = '\n'.join(report['errors']) + '\n'
+        details.insert('end', lead +
                        f"Limits: gravity {limits['gravity_min_g']}–{limits['gravity_max_g']} g; accel std ≤ {limits['accel_std_g']} g; "
                        f"gyro std ≤ {limits['gyro_std_dps']} °/s; gyro bias ≤ {limits['gyro_bias_dps']} °/s; coverage ≥ {limits['minimum_coverage']:.0%}.\n"
                        'Original counts remain unchanged. Baseline/profile are saved with each run. This does not calibrate GPS, yaw or accelerometer scale.')
@@ -729,12 +773,32 @@ class RecorderGUI:
             self.annotation_text.set('No active section · '+state.get('last_annotation', 'unmarked data remain unlabeled'))
         q = state.get('quality', {})
         if state.get('recording'):
-            self.quality_text.set(f"REC · {q.get('duration_s', 0):.0f} s · {q.get('sample_rows', 0):,} rows · "
+            tags = []
+            if state.get('run_calibrated') is False:
+                tags.append('UNCALIBRATED')
+            run_imus = state.get('run_active_imus') or ()
+            if len(run_imus) == 1:
+                tags.append(f'{run_imus[0].upper()} ONLY')
+            if not state.get('gps_live'):
+                tags.append('NO GPS')
+            prefix = f"REC [{' · '.join(tags)}]" if tags else 'REC'
+            self.quality_text.set(f"{prefix} · {q.get('duration_s', 0):.0f} s · {q.get('sample_rows', 0):,} rows · "
                                   f"gaps {q.get('sequence_gaps', 0)} · drops {q.get('queue_drops_during_run', 0)} · IMU errors {q.get('rows_with_bus_error', 0)} · "
                                   f"L/R {q.get('left_observed_hz') or 0:.1f}/{q.get('right_observed_hz') or 0:.1f} Hz · "
                                   f"GPS {q.get('sample_gps_coverage', 0):.0%}")
         elif not self.busy:
-            self.quality_text.set('Ready to start' if state.get('confirmed') else 'Calibrate and confirm before starting')
+            if state.get('can_start'):
+                tags = []
+                if not state.get('will_use_calibration'):
+                    tags.append('uncalibrated')
+                active_imus = state.get('active_sides') or ()
+                if len(active_imus) == 1:
+                    tags.append(f'{active_imus[0].title()} IMU only')
+                if not state.get('gps_ready'):
+                    tags.append('no GPS')
+                self.quality_text.set('Ready to start' + (f" ({' · '.join(tags)})" if tags else ''))
+            else:
+                self.quality_text.set(state.get('start_message') or 'Calibrate and confirm before starting')
         values = state.get('values')
         self.draw([value if state.get(f'{side}_ok') else None
                    for side, value in zip(('left', 'right'), values)] if values else None)
@@ -753,7 +817,9 @@ class RecorderGUI:
                 self.flash_button(value['label'])
         elif event == 'calibration_finished':
             self.report = value
-            self.log('Baseline passed; review report and confirm GPS' if value['passed'] else 'Baseline failed: '+'; '.join(value['errors']))
+            self.log(('Baseline passed; review report and confirm' if self.allow_no_gps.get()
+                      else 'Baseline passed; review report and confirm GPS')
+                     if value['passed'] else 'Baseline failed: '+'; '.join(value['errors']))
             self.show_report()
         elif event == 'started':
             self.busy = False
@@ -771,7 +837,11 @@ class RecorderGUI:
             if value.get('status') == 'complete':
                 self.condition.set('')
             if not self.closing:
+                imus = ', '.join(value.get('active_imus_at_start', ['left', 'right']))
+                calibrated = 'yes' if value.get('calibrated_at_start', True) else 'no (uncalibrated)'
+                gps_start = 'yes' if value.get('gps_ready_at_start', True) else 'no'
                 messagebox.showinfo('Run saved', f"Status: {value['status']}\n"
+                                    f"IMUs at start: {imus} · Calibrated: {calibrated} · GPS at start: {gps_start}\n"
                                     f"Rows: {q['sample_rows']:,}\nGaps: {q['sequence_gaps']}\n"
                                     f"L/R rate: {q.get('left_observed_hz') or 0:.1f}/{q.get('right_observed_hz') or 0:.1f} Hz\n"
                                     f"IMU error rows: {q['rows_with_bus_error']}\nGPS coverage: {q['sample_gps_coverage']:.1%}\n"
