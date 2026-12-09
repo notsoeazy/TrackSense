@@ -501,6 +501,50 @@ class RelaxedRecordingTests(unittest.TestCase):
             self.assertIsNotNone(recovered)
             self.assertEqual(recovered['source'], 'run_002')
 
+    def test_passing_calibration_auto_unchecks_overrides_and_preserves_unconfirmed_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Dual-IMU 20 s calibration auto-unchecks both allow_uncalibrated and allow_partial_imu.
+            model = Capture(tmp, allow_no_gps=True, allow_partial_imu=True, allow_uncalibrated=True)
+            model.ingest(('B,' + json.dumps(DEVICE)).encode(), now=1)
+            model.ingest(wire_sample(sample(0)), now=1)
+            model.begin_calibration(1)
+            for seq in range(1, 7502):
+                row = sample(seq)
+                now = row[1] / 1e6
+                model.ingest(wire_sample(row), now)
+            self.assertIsNotNone(model.calibration)
+            self.assertFalse(model.allow_uncalibrated)
+            self.assertFalse(model.allow_partial_imu)
+            self.assertTrue(any(ev == 'options_synced' for ev, _ in model.notices))
+
+            # If operator re-enables allow_uncalibrated and starts without clicking Confirm,
+            # the passing 20 s baseline is still preserved (flagged confirmed_by_operator=False).
+            model.set_options(allow_uncalibrated=True)
+            model.start('Unconfirmed but calibrated', '', now)
+            path = model.run.path
+            model.ingest(wire_sample(sample(7502)), now + .01)
+            model.finish('complete', 'test')
+            manifest = json.loads((path / 'run.json').read_text())
+            self.assertTrue(manifest['calibrated_at_start'])
+            self.assertIsNotNone(manifest['calibration'])
+            self.assertFalse(manifest['calibration']['confirmed_by_operator'])
+            with (path / 'raw/calibration.csv').open(newline='') as f:
+                self.assertGreater(len(list(csv.DictReader(f))), 7000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Single-IMU 20 s calibration auto-unchecks allow_uncalibrated but keeps allow_partial_imu=True.
+            model = Capture(tmp, allow_no_gps=True, allow_partial_imu=True, allow_uncalibrated=True)
+            model.ingest(('B,' + json.dumps(DEVICE)).encode(), now=1)
+            model.ingest(wire_sample(self._single_imu_row(0, 'left')), now=1)
+            model.begin_calibration(1)
+            for seq in range(1, 7502):
+                row = self._single_imu_row(seq, 'left')
+                now = row[1] / 1e6
+                model.ingest(wire_sample(row), now)
+            self.assertIsNotNone(model.calibration)
+            self.assertFalse(model.allow_uncalibrated)
+            self.assertTrue(model.allow_partial_imu)
+
 
 if __name__ == '__main__':
     unittest.main()

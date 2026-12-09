@@ -475,7 +475,15 @@ class Capture:
                         if self.calibration_report["passed"]:
                             self.calibration = self.calibration_report["profile"]
                             self.calibration["captured_host_utc"] = utc_now()
+                            self.calibration["confirmed_by_operator"] = False
+                            self.allow_uncalibrated = False
+                            if len(self._calibrated_sides()) == 2:
+                                self.allow_partial_imu = False
                             self._persist_baseline(include_csv=True)
+                            self.notices.append(("options_synced", {
+                                "allow_uncalibrated": self.allow_uncalibrated,
+                                "allow_partial_imu": self.allow_partial_imu,
+                            }))
                             self.calibration_message = (
                                 "IMU baseline ready. Review report and confirm."
                                 if self.allow_no_gps else
@@ -658,6 +666,7 @@ class Capture:
             raise ValueError(problem)
         gps_ok = self.gps_ready(now, stationary=True)
         self.confirmed = True
+        self.calibration["confirmed_by_operator"] = True
         self.calibration["confirmed_host_utc"] = utc_now()
         self.calibration["gps_confirmed"] = bool(gps_ok)
         if gps_ok:
@@ -714,6 +723,9 @@ class Capture:
         self.calibration_report = copy.deepcopy(saved.get("report"))
         self.calibration_sides = cal_sides
         self.confirmed = True
+        self.allow_uncalibrated = False
+        if len(cal_sides) == 2:
+            self.allow_partial_imu = False
         self.preview_rows.clear()
         self.preview_epoch += 1
         self.previous_baseline_info = saved_baseline_summary(self.output)
@@ -721,6 +733,10 @@ class Capture:
         side_label = "both IMUs" if len(cal_sides) == 2 else f"{cal_sides[0]} IMU only"
         stamp_part = f" · captured {captured} UTC" if captured else ""
         self.calibration_message = f"Previous baseline applied ({side_label}{stamp_part}). Keep mounts unchanged."
+        self.notices.append(("options_synced", {
+            "allow_uncalibrated": self.allow_uncalibrated,
+            "allow_partial_imu": self.allow_partial_imu,
+        }))
         self.notices.append(("baseline_applied", copy.deepcopy(self.calibration_report)))
         self.notices.append(("log", f"Applied previous baseline ({side_label}{stamp_part})"))
 
@@ -751,15 +767,19 @@ class Capture:
         return None
 
     def _active_calibration_usable(self, active):
-        if not self.confirmed or not self.calibration:
+        if not self.calibration:
             return False
         calibrated = self._calibrated_sides()
         if not active or not all(side in calibrated for side in active):
             return False
-        if (not self.allow_no_gps and not self.calibration.get("gps_confirmed", False) and
-                not self.calibration.get("reused_from_previous", False)):
-            return False
-        return True
+        if self.confirmed:
+            if (not self.allow_no_gps and not self.calibration.get("gps_confirmed", False) and
+                    not self.calibration.get("reused_from_previous", False)):
+                return self.allow_uncalibrated
+            return True
+        # Preserve a passing 20 s baseline even if Start Run was pressed with allow_uncalibrated
+        # before clicking Confirm, rather than silently discarding it.
+        return self.allow_uncalibrated
 
     def start(self, name, notes, now):
         problem = self.start_problem(now)
@@ -767,6 +787,10 @@ class Capture:
             raise ValueError(problem)
         active = self.active_sides(now)
         use_calibration = self._active_calibration_usable(active)
+        cal_payload = None
+        if use_calibration:
+            cal_payload = copy.deepcopy(self.calibration)
+            cal_payload["confirmed_by_operator"] = bool(self.confirmed)
         options = {
             "allow_no_gps": self.allow_no_gps,
             "allow_partial_imu": self.allow_partial_imu,
@@ -774,7 +798,7 @@ class Capture:
         }
         self.run = RunWriter(
             self.output, name, notes, self.device,
-            self.calibration if use_calibration else None,
+            cal_payload,
             self.baseline if use_calibration else [],
             capture_options=options,
             active_imus_at_start=active,

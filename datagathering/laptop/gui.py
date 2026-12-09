@@ -834,6 +834,11 @@ class RecorderGUI:
             self.show_report()
         elif event == 'baseline_applied':
             self.report = value
+        elif event == 'options_synced':
+            if 'allow_uncalibrated' in value:
+                self.allow_uncalibrated.set(bool(value['allow_uncalibrated']))
+            if 'allow_partial_imu' in value:
+                self.allow_partial_imu.set(bool(value['allow_partial_imu']))
         elif event == 'started':
             self.busy = False
             self.pending_id_clears.clear()

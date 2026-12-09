@@ -657,6 +657,18 @@ class GUISmokeTest(unittest.TestCase):
                     self.feed(f'M,{token},{self.tick + 1000}\n'.encode())
                 return len(command)
 
+            def produce(self):
+                while not self.shutdown.wait(.0027):
+                    if not self.live:
+                        continue
+                    self.seq += 1
+                    row = sample(self.seq)
+                    self.tick = row[1]
+                    data = b''
+                    if self.seq % 20 == 0:
+                        data += gps(row[1] - 500, valid=True, epoch=self.seq // 20 + 1, speed='25.0') + b'\n'
+                    self.feed(data + wire_sample(row) + b'\n')
+
         fake1 = FirmwarePort()
         fake2 = MovingRebootPort()
         ports = iter([fake1, fake2])
