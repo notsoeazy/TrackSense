@@ -17,6 +17,8 @@ from calibration import CALIBRATION_SECONDS, corrected_values, stationary_result
 from telemetry import SAMPLE_FIELDS, parse_gga, parse_rmc, parse_sample, utc_now
 
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[1] / "datasets" / "runs"
+BASELINE_CACHE_NAME = "last_baseline.json"
+BASELINE_CSV_NAME = "last_baseline.csv"
 GPS_MAX_AGE_S = 1.0
 STATIONARY_SPEED_KMH = 2.0
 GPS_FIELDS = ["gps_observation_id", "gps_device_rx_us", "gps_utc", "gps_valid",
@@ -49,6 +51,121 @@ def next_run_number(root):
     numbers = [int(match[1]) for p in Path(root).glob("run_*")
                if (match := re.fullmatch(r"run_(\d+)", p.name))]
     return max(numbers, default=0) + 1
+
+
+def _valid_saved_calibration(calibration):
+    if not isinstance(calibration, dict):
+        return False
+    sides = [side for side in ("left", "right") if isinstance(calibration.get(side), dict)]
+    if not sides:
+        return False
+    for side in sides:
+        entry = calibration[side]
+        bias = entry.get("gyro_bias_dps")
+        rot = entry.get("rotation_sensor_to_level")
+        if (not isinstance(bias, list) or len(bias) != 3 or
+                not isinstance(rot, list) or len(rot) != 3 or
+                any(not isinstance(r, list) or len(r) != 3 for r in rot)):
+            return False
+    return True
+
+
+def _load_baseline_csv(path):
+    if not path.is_file():
+        return []
+    rows = []
+    with path.open("r", newline="", encoding="utf-8") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+        if header != SAMPLE_FIELDS:
+            return []
+        for raw in reader:
+            if len(raw) != len(SAMPLE_FIELDS):
+                return []
+            rows.append(["" if cell == "" else int(cell) for cell in raw])
+    return rows
+
+
+def save_last_baseline(root, device, calibration, report=None, baseline=None):
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": 1,
+        "saved_host_utc": utc_now(),
+        "device": copy.deepcopy(device),
+        "calibration": copy.deepcopy(calibration),
+        "report": copy.deepcopy(report),
+    }
+    tmp_json = root / f"{BASELINE_CACHE_NAME}.tmp"
+    with tmp_json.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, allow_nan=False)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_json, root / BASELINE_CACHE_NAME)
+    if baseline is not None:
+        tmp_csv = root / f"{BASELINE_CSV_NAME}.tmp"
+        with tmp_csv.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(SAMPLE_FIELDS)
+            writer.writerows(baseline)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_csv, root / BASELINE_CSV_NAME)
+
+
+def load_last_baseline(root):
+    root = Path(root)
+    cache = root / BASELINE_CACHE_NAME
+    if cache.is_file():
+        try:
+            payload = json.loads(cache.read_text(encoding="utf-8"))
+            if (isinstance(payload, dict) and isinstance(payload.get("device"), dict) and
+                    _valid_saved_calibration(payload.get("calibration"))):
+                return {
+                    "device": payload["device"],
+                    "calibration": payload["calibration"],
+                    "report": payload.get("report"),
+                    "baseline": _load_baseline_csv(root / BASELINE_CSV_NAME),
+                    "source": BASELINE_CACHE_NAME,
+                }
+        except (OSError, ValueError, TypeError):
+            pass
+    # Fallback: recover the most recent calibrated run's profile if no cache file exists yet.
+    runs = sorted(
+        ((int(match[1]), p) for p in root.glob("run_*")
+         if p.is_dir() and (match := re.fullmatch(r"run_(\d+)", p.name))),
+        reverse=True,
+    )
+    for _, run_dir in runs:
+        manifest_path = run_dir / "run.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if (isinstance(manifest, dict) and isinstance(manifest.get("device"), dict) and
+                    _valid_saved_calibration(manifest.get("calibration"))):
+                return {
+                    "device": manifest["device"],
+                    "calibration": manifest["calibration"],
+                    "report": None,
+                    "baseline": _load_baseline_csv(run_dir / "raw" / "calibration.csv"),
+                    "source": run_dir.name,
+                }
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
+
+
+def saved_baseline_summary(root):
+    saved = load_last_baseline(root)
+    if not saved:
+        return None
+    cal = saved["calibration"]
+    return {
+        "sides": [side for side in ("left", "right") if side in cal],
+        "captured_host_utc": cal.get("original_captured_host_utc") or cal.get("captured_host_utc"),
+        "source": saved["source"],
+    }
 
 
 class RunWriter:
@@ -88,6 +205,7 @@ class RunWriter:
                          "gps_ready_at_start": (True if gps_ready_at_start is None
                                                 else bool(gps_ready_at_start)),
                          "calibrated_at_start": calibration is not None,
+                         "baseline_reused": bool(calibration and calibration.get("reused_from_previous", False)),
                          "gps_association": "latest RMC reception at or before left_us; max age 1 s",
                          "gps_start": None, "gps_end": None,
                          "requires_label_review": True,
@@ -279,6 +397,20 @@ class Capture:
         self.rejected = 0
         self.last_annotation = "No labels yet"
         self.last_summary = None
+        self.previous_baseline_info = saved_baseline_summary(self.output)
+
+    def _persist_baseline(self, include_csv=False):
+        if not self.device or not self.calibration:
+            return
+        try:
+            save_last_baseline(
+                self.output, self.device, self.calibration,
+                report=self.calibration_report,
+                baseline=self.baseline if include_csv else None,
+            )
+            self.previous_baseline_info = saved_baseline_summary(self.output)
+        except OSError as exc:
+            self.notices.append(("log", f"Warning: could not cache baseline for reuse: {exc}"))
 
     def set_options(self, *, allow_no_gps=None, allow_partial_imu=None, allow_uncalibrated=None):
         if self.run:
@@ -291,7 +423,9 @@ class Capture:
             self.allow_partial_imu = bool(allow_partial_imu)
         if allow_uncalibrated is not None:
             self.allow_uncalibrated = bool(allow_uncalibrated)
-        if not self.allow_no_gps and self.confirmed and not (self.calibration and self.calibration.get("gps_confirmed")):
+        if (not self.allow_no_gps and self.confirmed and
+                not (self.calibration and (self.calibration.get("gps_confirmed") or
+                                           self.calibration.get("reused_from_previous")))):
             self.confirmed = False
             self.calibration_message = "IMU baseline ready. Waiting for GPS and confirmation."
         if not self.allow_partial_imu and self.confirmed and len(self._calibrated_sides()) < 2:
@@ -341,6 +475,7 @@ class Capture:
                         if self.calibration_report["passed"]:
                             self.calibration = self.calibration_report["profile"]
                             self.calibration["captured_host_utc"] = utc_now()
+                            self._persist_baseline(include_csv=True)
                             self.calibration_message = (
                                 "IMU baseline ready. Review report and confirm."
                                 if self.allow_no_gps else
@@ -538,11 +673,56 @@ class Capture:
             self.calibration["gps_confirmation_observations"] = []
             self.calibration["gps_readiness_limits"] = None
         self.calibration["operator_attestation"] = "Level ground, fixed mounts and physically aligned forward axes"
+        self._persist_baseline(include_csv=False)
         sides = self._calibrated_sides()
         side_note = "" if len(sides) == 2 else f" ({sides[0]} IMU only)"
         gps_note = "" if gps_ok else " without GPS"
         self.calibration_message = f"Calibration confirmed{side_note}{gps_note}. Keep mounts unchanged."
         self.notices.append(("log", f"IMU baseline{' and GPS' if gps_ok else ''} confirmed{side_note}{gps_note}"))
+
+    def apply_previous_baseline(self, now):
+        if self.run:
+            raise ValueError("Stop the run before applying a previous baseline")
+        if self.calibrating:
+            raise ValueError("Wait for calibration to finish before applying a previous baseline")
+        if not self.device:
+            raise ValueError("Connect to the ESP32 before applying a previous baseline")
+        saved = load_last_baseline(self.output)
+        if not saved:
+            raise ValueError("No previous baseline found in the datasets folder")
+        saved_dev = saved.get("device") or {}
+        for key in ("accel_lsb_per_g", "gyro_lsb_per_dps"):
+            if saved_dev.get(key) != self.device.get(key):
+                raise ValueError(
+                    f"Previous baseline {key} ({saved_dev.get(key)}) does not match connected device ({self.device.get(key)}); recalibrate"
+                )
+        prev_cal = copy.deepcopy(saved["calibration"])
+        cal_sides = tuple(side for side in ("left", "right") if side in prev_cal)
+        if not self.allow_partial_imu and len(cal_sides) < 2:
+            raise ValueError("Previous baseline only covers one IMU; enable single-IMU mode or recalibrate both IMUs")
+        active = self.active_sides(now)
+        if active and not all(side in cal_sides for side in active):
+            missing = ", ".join(side for side in active if side not in cal_sides)
+            raise ValueError(f"Previous baseline is missing calibration for live IMU ({missing}); recalibrate")
+        prev_cal["reused_from_previous"] = True
+        prev_cal["reused_host_utc"] = utc_now()
+        prev_cal.setdefault("original_captured_host_utc", prev_cal.get("captured_host_utc"))
+        prev_cal["original_boot_id"] = saved_dev.get("boot_id")
+        prev_cal["reused_source"] = saved.get("source", BASELINE_CACHE_NAME)
+        self.calibration = prev_cal
+        self.baseline = saved.get("baseline") or []
+        self.calibration_report = copy.deepcopy(saved.get("report"))
+        self.calibration_sides = cal_sides
+        self.confirmed = True
+        self.preview_rows.clear()
+        self.preview_epoch += 1
+        self.previous_baseline_info = saved_baseline_summary(self.output)
+        captured = (prev_cal.get("original_captured_host_utc") or "")[:19].replace("T", " ")
+        side_label = "both IMUs" if len(cal_sides) == 2 else f"{cal_sides[0]} IMU only"
+        stamp_part = f" · captured {captured} UTC" if captured else ""
+        self.calibration_message = f"Previous baseline applied ({side_label}{stamp_part}). Keep mounts unchanged."
+        self.notices.append(("baseline_applied", copy.deepcopy(self.calibration_report)))
+        self.notices.append(("log", f"Applied previous baseline ({side_label}{stamp_part})"))
 
     def start_problem(self, now):
         if self.run:
@@ -563,7 +743,8 @@ class Capture:
                 return "Both IMUs must be calibrated before starting"
             if not all(side in calibrated for side in active):
                 return "Recalibrate so every live IMU has a baseline before starting"
-            if not self.allow_no_gps and not self.calibration.get("gps_confirmed", False):
+            if (not self.allow_no_gps and not self.calibration.get("gps_confirmed", False) and
+                    not self.calibration.get("reused_from_previous", False)):
                 return "Confirm calibration with GPS before starting"
         if not self.allow_no_gps and not self.gps_ready(now):
             return "Wait for a fresh GPS fix before starting"
@@ -575,7 +756,8 @@ class Capture:
         calibrated = self._calibrated_sides()
         if not active or not all(side in calibrated for side in active):
             return False
-        if not self.allow_no_gps and not self.calibration.get("gps_confirmed", False):
+        if (not self.allow_no_gps and not self.calibration.get("gps_confirmed", False) and
+                not self.calibration.get("reused_from_previous", False)):
             return False
         return True
 
@@ -735,12 +917,17 @@ class Capture:
                                                     if gps_stationary else
                                                     "IMU ready. Confirm calibration (without GPS)."),
                 "confirmed": self.confirmed, "calibration_message": self.calibration_message,
-                "calibration_ready": bool(self.calibration), "values": values,
+                "calibration_ready": bool(self.calibration),
+                "baseline_reused": bool(self.calibration and self.calibration.get("reused_from_previous")),
+                "has_previous_baseline": self.previous_baseline_info is not None,
+                "previous_baseline_info": copy.deepcopy(self.previous_baseline_info),
+                "values": values,
                 "can_start": not self.run and start_problem is None,
                 "start_message": start_problem,
                 "will_use_calibration": self._active_calibration_usable(active),
                 "recording": bool(self.run), "path": str(self.run.path) if self.run else "",
                 "run_calibrated": self.run.manifest["calibrated_at_start"] if self.run else None,
+                "run_baseline_reused": self.run.manifest["baseline_reused"] if self.run else None,
                 "run_active_imus": list(self.run.manifest["active_imus_at_start"]) if self.run else [],
                 "run_gps_at_start": self.run.manifest["gps_ready_at_start"] if self.run else None,
                 "quality": self.run.quality() if self.run else {},
@@ -781,6 +968,8 @@ class SerialWorker(threading.Thread):
             )
         elif action == "calibrate":
             self.model.begin_calibration(now)
+        elif action == "apply_previous_baseline":
+            self.model.apply_previous_baseline(now)
         elif action == "confirm":
             self.model.confirm(now, attested=details.get("attested", False))
         elif action == "start":

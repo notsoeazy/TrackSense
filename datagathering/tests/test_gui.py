@@ -635,3 +635,86 @@ class GUISmokeTest(unittest.TestCase):
                 for callback in root.tk.call('after', 'info'):
                     root.after_cancel(callback)
                 root.destroy()
+
+    def test_apply_previous_baseline_after_unexpected_stop_via_gui(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('No graphical display available')
+
+        class MovingRebootPort(FirmwarePort):
+            def write(self, command):
+                self.commands.append(command)
+                if command == b'INFO\n':
+                    boot_dev = {**DEVICE, 'boot_id': 'after-usb-drop'}
+                    row = sample(0)
+                    self.feed(('B,' + json.dumps(boot_dev) + '\n').encode() +
+                              gps(row[1] - 500, valid=True, epoch=1, speed='25.0') + b'\n' +
+                              wire_sample(row) + b'\n')
+                    self.live = True
+                elif command.startswith(b'MARK '):
+                    token = command.decode().strip().split()[1]
+                    self.feed(f'M,{token},{self.tick + 1000}\n'.encode())
+                return len(command)
+
+        fake1 = FirmwarePort()
+        fake2 = MovingRebootPort()
+        ports = iter([fake1, fake2])
+        with tempfile.TemporaryDirectory() as tmp, patch('serial.Serial', side_effect=lambda *a, **kw: next(ports)), \
+                patch('tkinter.messagebox.showinfo'), patch('tkinter.messagebox.showwarning'), \
+                patch('tkinter.messagebox.showerror'):
+            app = RecorderGUI(root, tmp)
+            try:
+                root.overrideredirect(True)
+                root.geometry('980x700+50+50')
+                root.update()
+                app.port.set('TEST')
+                app.connect_button.invoke()
+                wait_for(lambda: app.latest.get('sensors_ready'), pump=root.update)
+                self.assertEqual(str(app.apply_baseline_button['state']), 'disabled')
+
+                # First connection: calibrate, confirm, start, then drop USB unexpectedly.
+                app.tabs.select(1)
+                app.attested.set(True)
+                app.refresh_state()
+                app.calibrate_button.invoke()
+                wait_for(lambda: app.worker.model.calibrating, pump=root.update)
+                fake1.baseline()
+                wait_for(lambda: str(app.confirm_button['state']) == 'normal', pump=root.update)
+                app.report_window.destroy()
+                app.confirm_button.invoke()
+                wait_for(lambda: str(app.start_button['state']) == 'normal', pump=root.update)
+                app.start_button.invoke()
+                wait_for(lambda: app.latest.get('recording'), pump=root.update)
+                fake1.broken = True
+                wait_for(lambda: not app.worker.is_alive() and not app.latest, pump=root.update)
+
+                # Reconnect on the move: apply previous baseline and immediately start run_002.
+                app.connect_button.invoke()
+                wait_for(lambda: str(app.apply_baseline_button['state']) == 'normal', pump=root.update)
+                self.assertEqual(str(app.start_button['state']), 'disabled')
+                app.apply_baseline_button.invoke()
+                wait_for(lambda: str(app.start_button['state']) == 'normal', pump=root.update)
+                self.assertIn('reused baseline', app.quality_text.get())
+                self.assertEqual(str(app.report_button['state']), 'normal')
+                app.start_button.invoke()
+                wait_for(lambda: app.latest.get('recording'), pump=root.update)
+                self.assertIn('REUSED BASELINE', app.quality_text.get())
+                app.stop_button.invoke()
+                wait_for(lambda: app.worker.model.last_summary is not None, pump=root.update)
+
+                m2 = json.loads((Path(tmp) / 'run_002' / 'run.json').read_text())
+                self.assertEqual(m2['status'], 'complete')
+                self.assertTrue(m2['calibrated_at_start'])
+                self.assertTrue(m2['baseline_reused'])
+                self.assertTrue(m2['calibration']['reused_from_previous'])
+            finally:
+                if app.worker and app.worker.is_alive():
+                    app.worker.submit('disconnect')
+                    app.worker.join(timeout=5)
+                for fake in (fake1, fake2):
+                    fake.shutdown.set()
+                    fake.producer.join(timeout=2)
+                for callback in root.tk.call('after', 'info'):
+                    root.after_cancel(callback)
+                root.destroy()

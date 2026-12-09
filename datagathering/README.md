@@ -174,8 +174,11 @@ queue may show a gap if the GUI falls behind; it never removes recording samples
    to two seconds for marker acknowledgements, flushes files, hashes them and shows
    a summary. Missing acknowledgements mark the run interrupted.
 8. Record another run with the same confirmed calibration only if the mounts remain
-   unchanged. A reconnect requires recalibration. Changing calibration during a run
-   is prohibited. A GPS outage during a run does not stop IMU collection.
+   unchanged. After an unexpected disconnect or restart when you cannot stop for 20 s,
+   press **Apply previous baseline** to reload the last saved baseline (`last_baseline.json`)
+   and resume immediately; reused runs are flagged with `baseline_reused: true` in `run.json`.
+   Changing calibration during a run is prohibited. A GPS outage during a run does not stop
+   IMU collection.
 
 The passenger operates the GUI; the driver drives. Disable laptop sleep/USB suspend,
 secure the laptop and cable, and reserve battery/disk capacity. Allow several hundred

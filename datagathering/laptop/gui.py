@@ -153,6 +153,8 @@ class RecorderGUI:
         controls.grid(row=3, column=0, columnspan=2, sticky='w')
         self.calibrate_button = ttk.Button(controls, text='Capture stationary baseline · 20 s', command=self.calibrate)
         self.calibrate_button.pack(side='left', padx=(0, 8))
+        self.apply_baseline_button = ttk.Button(controls, text='Apply previous baseline', command=self.apply_previous_baseline)
+        self.apply_baseline_button.pack(side='left', padx=(0, 8))
         self.confirm_button = ttk.Button(controls, text='Confirm IMU + GPS', command=self.confirm)
         self.confirm_button.pack(side='left', padx=(0, 8))
         self.report_button = ttk.Button(controls, text='View baseline report', command=self.show_report)
@@ -169,7 +171,7 @@ class RecorderGUI:
             overrides, variable=self.allow_uncalibrated, text='Allow without calibration', command=self.sync_options)
         self.allow_uncalibrated_check.pack(side='left')
         ttk.Label(recording_tab, textvariable=self.calibration_text, wraplength=800).grid(row=5, column=0, columnspan=2, sticky='w', pady=8)
-        ttk.Label(recording_tab, text='1  Capture baseline → review report → confirm IMU + GPS (or enable overrides above for bench/mobile runs)\n'
+        ttk.Label(recording_tab, text='1  Capture baseline → review report → confirm IMU + GPS (or Apply previous baseline after an unexpected stop)\n'
                   '2  Start Run → view live signals and tap labels below\n'
                   '3  Stop Run to finish normally. USB loss automatically saves an interrupted run.\n\n'
                   'The preview uses the saved baseline after calibration. Original counts are always recorded.',
@@ -306,6 +308,9 @@ class RecorderGUI:
                 self.report_window.destroy()
             self.send('calibrate')
 
+    def apply_previous_baseline(self):
+        self.send('apply_previous_baseline')
+
     def confirm(self):
         self.send('confirm', attested=self.attested.get())
 
@@ -427,6 +432,8 @@ class RecorderGUI:
         self.enable(self.allow_uncalibrated_check, stopped and not state.get('calibrating'))
         self.enable(self.calibrate_button, alive and stopped and state.get('sensors_ready') and
                     self.attested.get() and not state.get('calibrating'))
+        self.enable(self.apply_baseline_button, alive and stopped and state.get('device_ready') and
+                    state.get('has_previous_baseline') and not state.get('calibrating'))
         confirm_label = ('Confirm IMU + GPS'
                          if (not self.allow_no_gps.get() or state.get('gps_stationary_ready'))
                          else 'Confirm IMU (no GPS)')
@@ -776,6 +783,8 @@ class RecorderGUI:
             tags = []
             if state.get('run_calibrated') is False:
                 tags.append('UNCALIBRATED')
+            elif state.get('run_baseline_reused'):
+                tags.append('REUSED BASELINE')
             run_imus = state.get('run_active_imus') or ()
             if len(run_imus) == 1:
                 tags.append(f'{run_imus[0].upper()} ONLY')
@@ -791,6 +800,8 @@ class RecorderGUI:
                 tags = []
                 if not state.get('will_use_calibration'):
                     tags.append('uncalibrated')
+                elif state.get('baseline_reused'):
+                    tags.append('reused baseline')
                 active_imus = state.get('active_sides') or ()
                 if len(active_imus) == 1:
                     tags.append(f'{active_imus[0].title()} IMU only')
@@ -821,6 +832,8 @@ class RecorderGUI:
                       else 'Baseline passed; review report and confirm GPS')
                      if value['passed'] else 'Baseline failed: '+'; '.join(value['errors']))
             self.show_report()
+        elif event == 'baseline_applied':
+            self.report = value
         elif event == 'started':
             self.busy = False
             self.pending_id_clears.clear()
@@ -838,7 +851,12 @@ class RecorderGUI:
                 self.condition.set('')
             if not self.closing:
                 imus = ', '.join(value.get('active_imus_at_start', ['left', 'right']))
-                calibrated = 'yes' if value.get('calibrated_at_start', True) else 'no (uncalibrated)'
+                if not value.get('calibrated_at_start', True):
+                    calibrated = 'no (uncalibrated)'
+                elif value.get('baseline_reused'):
+                    calibrated = 'yes (reused baseline)'
+                else:
+                    calibrated = 'yes'
                 gps_start = 'yes' if value.get('gps_ready_at_start', True) else 'no'
                 messagebox.showinfo('Run saved', f"Status: {value['status']}\n"
                                     f"IMUs at start: {imus} · Calibrated: {calibrated} · GPS at start: {gps_start}\n"

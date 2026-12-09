@@ -442,6 +442,65 @@ class RelaxedRecordingTests(unittest.TestCase):
             self.assertEqual(rows[0]['right_az_count'], '1024')
             self.assertEqual(rows[0]['gps_valid'], '0')
 
+    def test_save_and_apply_previous_baseline_across_reconnect_and_run_fallback(self):
+        from capture import BASELINE_CACHE_NAME, BASELINE_CSV_NAME, load_last_baseline
+        with tempfile.TemporaryDirectory() as tmp:
+            # Session 1: calibrate, confirm, and record run_001.
+            model1, now1 = calibrated_capture(tmp)
+            model1.confirm(now1, attested=True)
+            model1.start('Initial run', '', now1)
+            model1.ingest(wire_sample(sample(7502)), now1 + .01)
+            model1.finish('failed', 'Simulated USB loss')
+            self.assertTrue((Path(tmp) / BASELINE_CACHE_NAME).is_file())
+            self.assertTrue((Path(tmp) / BASELINE_CSV_NAME).is_file())
+
+            # Session 2: brand-new Capture (reconnect / restart with a new boot_id) on the move.
+            model2 = Capture(tmp)
+            new_device = {**DEVICE, 'boot_id': 'rebooted-xyz'}
+            model2.ingest(('B,' + json.dumps(new_device)).encode(), now=1.0)
+            row0 = sample(0)
+            now2 = row0[1] / 1e6
+            model2.ingest(wire_sample(row0), now2)
+            # Single moving GPS fix (25 knots) — not stationary.
+            model2.ingest(gps(row0[1] - 500, valid=True, epoch=1, speed='25.0'), now2)
+            snap = model2.snapshot(now2)
+            self.assertTrue(snap['has_previous_baseline'])
+            self.assertFalse(snap['confirmed'])
+            self.assertFalse(snap['can_start'])
+
+            # Apply previous baseline and immediately start run_002.
+            model2.apply_previous_baseline(now2)
+            snap_after = model2.snapshot(now2)
+            self.assertTrue(snap_after['confirmed'])
+            self.assertTrue(snap_after['baseline_reused'])
+            self.assertTrue(snap_after['can_start'])
+            model2.start('Resumed run', 'after disconnect', now2)
+            path2 = model2.run.path
+            model2.ingest(wire_sample(sample(1)), now2 + .01)
+            model2.finish('complete', 'test')
+
+            m2 = json.loads((path2 / 'run.json').read_text())
+            self.assertTrue(m2['calibrated_at_start'])
+            self.assertTrue(m2['baseline_reused'])
+            self.assertTrue(m2['calibration']['reused_from_previous'])
+            self.assertEqual(m2['calibration']['original_boot_id'], 'abc')
+            with (path2 / 'raw/calibration.csv').open(newline='') as f:
+                self.assertGreater(len(list(csv.DictReader(f))), 7000)
+
+            # Scale mismatch must be rejected cleanly.
+            model3 = Capture(tmp)
+            model3.ingest(('B,' + json.dumps({**DEVICE, 'boot_id': 'other', 'accel_lsb_per_g': 2048})).encode(), now=1.0)
+            model3.ingest(wire_sample(sample(0)), now=1.0)
+            with self.assertRaisesRegex(ValueError, 'accel_lsb_per_g'):
+                model3.apply_previous_baseline(1.0)
+
+            # Deleting cache falls back to the latest calibrated run folder.
+            (Path(tmp) / BASELINE_CACHE_NAME).unlink()
+            (Path(tmp) / BASELINE_CSV_NAME).unlink()
+            recovered = load_last_baseline(tmp)
+            self.assertIsNotNone(recovered)
+            self.assertEqual(recovered['source'], 'run_002')
+
 
 if __name__ == '__main__':
     unittest.main()
