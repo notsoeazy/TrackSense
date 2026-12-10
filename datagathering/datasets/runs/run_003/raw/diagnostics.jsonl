@@ -1,0 +1,3 @@
+{"host_utc": "2026-12-09T07:53:13.958846+00:00", "kind": "marker_requested", "marker_id": "884c686a22934eecb66d7f8822e6fa44", "action": "mark", "encounter_id": "ef8ba04bd327474eb5a265bf2de62336", "condition_id": "", "class": "speed_bump", "undo_of": "", "requested_host_utc": "2026-12-09T07:53:13.958788+00:00"}
+{"host_utc": "2026-12-09T07:53:24.842734+00:00", "kind": "marker_requested", "marker_id": "1535169ebaaf4d4e8b6f1a269d524a7a", "action": "mark", "encounter_id": "ed0ee96f02e949be852095b7f854dbe4", "condition_id": "", "class": "speed_bump", "undo_of": "", "requested_host_utc": "2026-12-09T07:53:24.842678+00:00"}
+{"host_utc": "2026-12-09T07:54:57.974382+00:00", "kind": "closed", "status": "complete", "reason": "Operator stopped"}
