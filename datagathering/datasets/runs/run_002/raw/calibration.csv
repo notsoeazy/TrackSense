@@ -1,0 +1,1 @@
+seq,left_us,right_us,done_us,left_ok,right_ok,queue_drops,acquisition_faults,left_ax_count,left_ay_count,left_az_count,left_gx_count,left_gy_count,left_gz_count,right_ax_count,right_ay_count,right_az_count,right_gx_count,right_gy_count,right_gz_count,left_fifo_bytes,right_fifo_bytes
