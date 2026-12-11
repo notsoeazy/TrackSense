@@ -1,0 +1,1 @@
+marker_id,action,encounter_id,condition_id,class,device_us,requested_host_utc,ack_host_utc,undo_of,gps_observation_id,gps_device_rx_us,gps_utc,gps_valid,gps_age_ms,latitude,longitude,speed_kmh
