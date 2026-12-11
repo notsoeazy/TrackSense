@@ -53,6 +53,7 @@ MAX_GPS_GAP_S = 1.5
 PEAK_SEARCH_RADIUS_S = 2.0
 
 REVIEW_FILENAME = "review.json"
+SELECTION_FILENAME = "curator_selection.json"
 CHANNEL_NAMES = (
     "left_ax", "left_ay", "left_az", "left_gx", "left_gy", "left_gz",
     "right_ax", "right_ay", "right_az", "right_gx", "right_gy", "right_gz",
@@ -772,12 +773,14 @@ def quota_matrix(windows: list[dict], *, approved_only: bool = True) -> dict[str
 
 
 def export_dataset(runs_root: Path, export_dir: Path, *,
+                   include_runs: set[str] | list[str] | None = None,
                    include_out_of_range_speed: bool = False,
                    include_imu_dropout: bool = False) -> dict:
-    """Export all approved Spatial & Timed windows across reviewed runs with strict ID deduplication."""
+    """Export all approved Spatial & Timed windows across selected reviewed runs with strict ID deduplication."""
     runs_root = Path(runs_root)
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
+    allowed_runs = set(include_runs) if include_runs is not None else None
 
     summary = {
         "schema": 1,
@@ -799,6 +802,8 @@ def export_dataset(runs_root: Path, export_dir: Path, *,
         filtered_out = 0
 
         for run_dir in discover_runs(runs_root):
+            if allowed_runs is not None and run_dir.name not in allowed_runs:
+                continue
             review = load_review(run_dir)
             if not review:
                 continue
@@ -891,3 +896,207 @@ def export_dataset(runs_root: Path, export_dir: Path, *,
     summary_path = export_dir / "dataset_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
     return summary
+
+
+def run_summary_entry(run_dir: Path) -> dict:
+    """Lightweight metadata for one run folder without loading recording.csv."""
+    run_dir = Path(run_dir)
+    manifest = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    started = manifest.get("started_host_utc") or ""
+    survey_day = started[:10] if len(started) >= 10 and started[4] == "-" else "unknown"
+    review = load_review(run_dir)
+    sp_app = sum(1 for w in (review.get("spatial_windows") or []) if w.get("status") == "approved") if review else 0
+    tm_app = sum(1 for w in (review.get("timed_windows") or []) if w.get("status") == "approved") if review else 0
+    return {
+        "run_name": run_dir.name,
+        "display_name": manifest.get("name") or run_dir.name,
+        "run_id": manifest.get("run_id") or run_dir.name,
+        "survey_day": survey_day,
+        "duration_s": float((manifest.get("quality") or {}).get("duration_s") or 0.0),
+        "calibrated": bool(manifest.get("calibration")),
+        "has_review": review is not None,
+        "spatial_approved": sp_app,
+        "timed_approved": tm_app,
+    }
+
+
+def load_excluded_runs(runs_root: Path) -> set[str]:
+    path = Path(runs_root) / SELECTION_FILENAME
+    if not path.is_file():
+        return set()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("excluded_runs"), list):
+            return {str(name) for name in data["excluded_runs"]}
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def save_excluded_runs(runs_root: Path, excluded: set[str] | list[str]) -> Path:
+    runs_root = Path(runs_root)
+    runs_root.mkdir(parents=True, exist_ok=True)
+    target = runs_root / SELECTION_FILENAME
+    tmp = runs_root / f"{SELECTION_FILENAME}.tmp"
+    payload = {"schema": 1, "updated_host_utc": utc_now(), "excluded_runs": sorted(set(excluded))}
+    with tmp.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, allow_nan=False)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, target)
+    return target
+
+
+def condition_breakdown(runs_root: Path, domain: str, *,
+                        include_runs: set[str] | list[str] | None = None,
+                        approved_only: bool = True,
+                        in_memory_reviews: dict[str, dict] | None = None) -> list[dict]:
+    """Group windows by (condition_id, label) across selected runs with speed-band counts."""
+    allowed = set(include_runs) if include_runs is not None else None
+    key = f"{domain}_windows"
+    band_cols = [b[0] for b in SPEED_BANDS] + ["out_of_range", "no_gps"]
+    groups: dict[tuple[str, str], dict] = {}
+    seen_ids: set[str] = set()
+
+    for run_dir in discover_runs(runs_root):
+        if allowed is not None and run_dir.name not in allowed:
+            continue
+        info = run_summary_entry(run_dir)
+        review = (in_memory_reviews or {}).get(run_dir.name)
+        if review is None:
+            review = load_review(run_dir)
+        if not review:
+            continue
+        for w in review.get(key) or []:
+            if approved_only and w.get("status") != "approved":
+                continue
+            wid = w.get("window_id")
+            if wid in seen_ids:
+                continue
+            seen_ids.add(wid)
+            cond = (w.get("condition_id") or "").strip()
+            cls = w.get("label") or "unknown"
+            gkey = (cond, cls)
+            if gkey not in groups:
+                groups[gkey] = {
+                    "condition_id": cond,
+                    "display_condition": cond or "(unassigned)",
+                    "label": cls,
+                    "days": set(),
+                    "runs": set(),
+                    "bands": {b: 0 for b in band_cols},
+                    "total": 0,
+                }
+            g = groups[gkey]
+            g["days"].add(info["survey_day"])
+            g["runs"].add(run_dir.name)
+            band = w.get("speed_band") or speed_band_for(w.get("mean_speed_kmh"))
+            if band not in g["bands"]:
+                band = "out_of_range"
+            g["bands"][band] += 1
+            g["total"] += 1
+
+    result = []
+    for g in groups.values():
+        result.append({
+            "condition_id": g["condition_id"],
+            "display_condition": g["display_condition"],
+            "label": g["label"],
+            "days": sorted(g["days"]),
+            "runs": sorted(g["runs"]),
+            "bands": g["bands"],
+            "total": g["total"],
+        })
+    result.sort(key=lambda item: (item["condition_id"] == "", item["label"], item["condition_id"]))
+    return result
+
+
+def rename_condition(runs_root: Path, old_condition_id: str, new_condition_id: str, *,
+                     label_filter: str | None = None,
+                     include_runs: set[str] | list[str] | None = None) -> dict:
+    """Rename a road condition_id across Spatial & Timed windows in selected runs' review.json files."""
+    old_clean = "" if old_condition_id == "(unassigned)" else (old_condition_id or "").strip()
+    new_clean = (new_condition_id or "").strip()
+    allowed = set(include_runs) if include_runs is not None else None
+    runs_updated = 0
+    windows_updated = 0
+    touched_runs: list[str] = []
+
+    for run_dir in discover_runs(runs_root):
+        if allowed is not None and run_dir.name not in allowed:
+            continue
+        review = load_review(run_dir)
+        if not review:
+            continue
+        changed = False
+        for key in ("spatial_windows", "timed_windows"):
+            for w in review.get(key) or []:
+                cur = (w.get("condition_id") or "").strip()
+                if cur != old_clean:
+                    continue
+                if label_filter and w.get("label") != label_filter:
+                    continue
+                if cur != new_clean:
+                    w["condition_id"] = new_clean
+                    windows_updated += 1
+                    changed = True
+        if changed:
+            save_review(
+                run_dir,
+                review.get("run_id") or run_dir.name,
+                review.get("route_group", ""),
+                review.get("spatial_windows") or [],
+                review.get("timed_windows") or [],
+            )
+            runs_updated += 1
+            touched_runs.append(run_dir.name)
+    return {
+        "runs_updated": runs_updated,
+        "windows_updated": windows_updated,
+        "touched_runs": touched_runs,
+    }
+
+
+def list_survey_windows(runs_root: Path, domain: str, *,
+                        include_runs: set[str] | list[str] | None = None,
+                        class_filter: str | None = None,
+                        band_filter: str | None = None,
+                        approved_only: bool = True,
+                        in_memory_reviews: dict[str, dict] | None = None) -> list[dict]:
+    """Return individual windows across selected runs for Survey & Conditions drill-down."""
+    allowed = set(include_runs) if include_runs is not None else None
+    key = f"{domain}_windows"
+    rows: list[dict] = []
+    seen_ids: set[str] = set()
+
+    for run_dir in discover_runs(runs_root):
+        if allowed is not None and run_dir.name not in allowed:
+            continue
+        info = run_summary_entry(run_dir)
+        review = (in_memory_reviews or {}).get(run_dir.name)
+        if review is None:
+            review = load_review(run_dir)
+        if not review:
+            continue
+        for w in review.get(key) or []:
+            if approved_only and w.get("status") != "approved":
+                continue
+            wid = w.get("window_id")
+            if wid in seen_ids:
+                continue
+            seen_ids.add(wid)
+            if class_filter and class_filter != "all" and w.get("label") != class_filter:
+                continue
+            band = w.get("speed_band") or speed_band_for(w.get("mean_speed_kmh"))
+            if band_filter and band_filter != "All bands" and band != band_filter:
+                continue
+            rows.append({
+                **w,
+                "run_name": run_dir.name,
+                "display_run_name": info["display_name"],
+                "survey_day": info["survey_day"],
+                "speed_band": band,
+            })
+
+    rows.sort(key=lambda item: (item["survey_day"], item["run_name"], item.get("start_us", 0)))
+    return rows

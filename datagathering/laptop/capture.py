@@ -53,6 +53,68 @@ def next_run_number(root):
     return max(numbers, default=0) + 1
 
 
+def _existing_run_names(root):
+    root = Path(root)
+    if not root.is_dir():
+        return [], None
+    runs = sorted(
+        ((int(match[1]), p) for p in root.glob("run_*")
+         if p.is_dir() and (match := re.fullmatch(r"run_(\d+)", p.name))),
+        key=lambda item: item[0],
+    )
+    names = []
+    for _, run_dir in runs:
+        manifest_path = run_dir / "run.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            name = (json.loads(manifest_path.read_text(encoding="utf-8")).get("name") or "").strip()
+            if name:
+                names.append(name)
+        except (OSError, ValueError, TypeError):
+            continue
+    return names, (names[-1] if names else None)
+
+
+def deduplicate_run_name(root, desired_name):
+    """Ensure desired_name does not duplicate an existing run name (appending -1, -2, ...)."""
+    name = (desired_name or "").strip()
+    if not name:
+        return f"Run {next_run_number(root)}"
+    existing, _ = _existing_run_names(root)
+    existing_lower = {n.lower() for n in existing}
+    if name.lower() not in existing_lower:
+        return name
+    return next_suggested_run_name(root, name)
+
+
+def next_suggested_run_name(root, previous_name=None):
+    """Suggest the next run name, remembering the previous base name and auto-incrementing."""
+    existing, latest = _existing_run_names(root)
+    existing_lower = {n.lower() for n in existing}
+    base = (previous_name if previous_name is not None else latest or "").strip()
+    if not base:
+        return f"Run {next_run_number(root)}"
+    match = re.fullmatch(r"(.*?)([-\s_]+)(\d+)", base)
+    if match:
+        stem, sep, num = match.group(1), match.group(2), int(match.group(3))
+        candidate_num = num + 1
+        while f"{stem}{sep}{candidate_num}".lower() in existing_lower:
+            candidate_num += 1
+        return f"{stem}{sep}{candidate_num}"
+    match_tight = re.fullmatch(r"(.*?)(\d+)", base)
+    if match_tight and match_tight.group(1):
+        stem, num = match_tight.group(1), int(match_tight.group(2))
+        candidate_num = num + 1
+        while f"{stem}{candidate_num}".lower() in existing_lower:
+            candidate_num += 1
+        return f"{stem}{candidate_num}"
+    candidate_num = 1
+    while f"{base}-{candidate_num}".lower() in existing_lower:
+        candidate_num += 1
+    return f"{base}-{candidate_num}"
+
+
 def _valid_saved_calibration(calibration):
     if not isinstance(calibration, dict):
         return False
@@ -797,7 +859,7 @@ class Capture:
             "allow_uncalibrated": self.allow_uncalibrated,
         }
         self.run = RunWriter(
-            self.output, name, notes, self.device,
+            self.output, deduplicate_run_name(self.output, name), notes, self.device,
             cal_payload,
             self.baseline if use_calibration else [],
             capture_options=options,
@@ -937,7 +999,7 @@ class Capture:
                 "gps_age_s": max(0., now-gps["host_monotonic"]) if gps else None,
                 "calibrating": self.calibrating,
                 "can_confirm": not self.confirmed and not self.run and problem is None,
-                "confirmation_message": problem or ("IMU and GPS ready. Confirm calibration."
+                "confirmation_message": problem or ("IMU and GPS ready (no map/Wi-Fi needed). Confirm calibration."
                                                     if gps_stationary else
                                                     "IMU ready. Confirm calibration (without GPS)."),
                 "confirmed": self.confirmed, "calibration_message": self.calibration_message,

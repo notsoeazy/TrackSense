@@ -28,6 +28,7 @@ class GUISmokeTest(unittest.TestCase):
         fake = FirmwarePort()
         with tempfile.TemporaryDirectory() as tmp, patch('serial.Serial', return_value=fake), \
                 patch('tkinter.messagebox.showinfo'), patch('tkinter.messagebox.showwarning'), \
+                patch('tkinter.simpledialog.askstring', side_effect=lambda *a, **kw: kw.get('initialvalue', 'Run 1')), \
                 patch('tkinter.messagebox.showerror') as errors:
             app = RecorderGUI(root, tmp)
             try:
@@ -502,6 +503,7 @@ class GUISmokeTest(unittest.TestCase):
         fake = SingleNoGpsPort()
         with tempfile.TemporaryDirectory() as tmp, patch('serial.Serial', return_value=fake), \
                 patch('tkinter.messagebox.showinfo'), patch('tkinter.messagebox.showwarning'), \
+                patch('tkinter.simpledialog.askstring', side_effect=lambda *a, **kw: kw.get('initialvalue', 'Run 1')), \
                 patch('tkinter.messagebox.showerror') as errors:
             app = RecorderGUI(root, tmp)
             try:
@@ -596,6 +598,7 @@ class GUISmokeTest(unittest.TestCase):
         fake = RightOnlyNoGpsPort()
         with tempfile.TemporaryDirectory() as tmp, patch('serial.Serial', return_value=fake), \
                 patch('tkinter.messagebox.showinfo'), patch('tkinter.messagebox.showwarning'), \
+                patch('tkinter.simpledialog.askstring', side_effect=lambda *a, **kw: kw.get('initialvalue', 'Run 1')), \
                 patch('tkinter.messagebox.showerror') as errors:
             app = RecorderGUI(root, tmp)
             try:
@@ -674,6 +677,7 @@ class GUISmokeTest(unittest.TestCase):
         ports = iter([fake1, fake2])
         with tempfile.TemporaryDirectory() as tmp, patch('serial.Serial', side_effect=lambda *a, **kw: next(ports)), \
                 patch('tkinter.messagebox.showinfo'), patch('tkinter.messagebox.showwarning'), \
+                patch('tkinter.simpledialog.askstring', side_effect=lambda *a, **kw: kw.get('initialvalue', 'Run 1')), \
                 patch('tkinter.messagebox.showerror'):
             app = RecorderGUI(root, tmp)
             try:
@@ -727,6 +731,86 @@ class GUISmokeTest(unittest.TestCase):
                 for fake in (fake1, fake2):
                     fake.shutdown.set()
                     fake.producer.join(timeout=2)
+                for callback in root.tk.call('after', 'info'):
+                    root.after_cancel(callback)
+                root.destroy()
+
+    def test_run_name_prompt_synced_graph_limits_and_offline_gps_confirm(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('No graphical display available')
+        fake = FirmwarePort()
+        prompted = []
+        def fake_prompt(*args, **kwargs):
+            prompted.append(kwargs.get('initialvalue'))
+            return 'adnu' if len(prompted) == 1 else kwargs.get('initialvalue')
+
+        with tempfile.TemporaryDirectory() as tmp, patch('serial.Serial', return_value=fake), \
+                patch('tkinter.messagebox.showinfo'), patch('tkinter.messagebox.showwarning'), \
+                patch('tkinter.simpledialog.askstring', side_effect=fake_prompt), \
+                patch('tkinter.messagebox.showerror') as errors:
+            app = RecorderGUI(root, tmp)
+            try:
+                root.overrideredirect(True)
+                root.geometry('980x700+50+50')
+                root.update()
+                # Verify synced L/R auto limits and fixed limits.
+                app.traces[0].append((1.0, [0.0, 0.0, 5.0, 0.0, 0.0, 120.0]))
+                app.traces[1].append((1.0, [0.0, 0.0, 1.0, 0.0, 0.0, 10.0]))
+                app.sync_graph_limits.set(True)
+                self.assertEqual(app._graph_y_bounds(0), app._graph_y_bounds(1))
+                self.assertEqual(app._graph_y_bounds(2), app._graph_y_bounds(3))
+                app.accel_limit_g.set(8.0)
+                app.gyro_limit_dps.set(500.0)
+                app.graph_fixed_limits.set(True)
+                app._on_graph_limit_change()
+                self.assertEqual(app._graph_y_bounds(0), (-8.0, 8.0))
+                self.assertEqual(app._graph_y_bounds(1), (-8.0, 8.0))
+                self.assertEqual(app._graph_y_bounds(2), (-500.0, 500.0))
+                self.assertEqual(app._graph_y_bounds(3), (-500.0, 500.0))
+
+                # Simulate offline map (no Wi-Fi) while GPS output is live; Confirm + Start must still work.
+                app.map_view.failed = True
+                app.port.set('TEST')
+                app.connect_button.invoke()
+                wait_for(lambda: app.latest.get('sensors_ready'), pump=root.update)
+                app.attested.set(True)
+                app.refresh_state()
+                app.calibrate_button.invoke()
+                wait_for(lambda: app.worker.model.calibrating, pump=root.update)
+                fake.baseline()
+                wait_for(lambda: str(app.confirm_button['state']) == 'normal', pump=root.update)
+                app.report_window.destroy()
+                app.confirm_button.invoke()
+                wait_for(lambda: str(app.start_button['state']) == 'normal', pump=root.update)
+
+                # Run 1 named "adnu" -> next suggested name must automatically be "adnu-1".
+                app.start_button.invoke()
+                wait_for(lambda: app.latest.get('recording'), pump=root.update)
+                app.stop_button.invoke()
+                wait_for(lambda: app.worker.model.last_summary is not None, pump=root.update)
+                wait_for(lambda: app.name.get() == 'adnu-1', pump=root.update)
+                m1 = json.loads((Path(tmp) / 'run_001' / 'run.json').read_text())
+                self.assertEqual(m1['name'], 'adnu')
+
+                # Run 2 accepts suggested "adnu-1" -> next suggested becomes "adnu-2".
+                wait_for(lambda: str(app.start_button['state']) == 'normal', pump=root.update)
+                app.worker.model.last_summary = None
+                app.start_button.invoke()
+                wait_for(lambda: app.latest.get('recording'), pump=root.update)
+                app.stop_button.invoke()
+                wait_for(lambda: app.worker.model.last_summary is not None, pump=root.update)
+                wait_for(lambda: app.name.get() == 'adnu-2', pump=root.update)
+                m2 = json.loads((Path(tmp) / 'run_002' / 'run.json').read_text())
+                self.assertEqual(m2['name'], 'adnu-1')
+                errors.assert_not_called()
+            finally:
+                if app.worker and app.worker.is_alive():
+                    app.worker.submit('disconnect')
+                    app.worker.join(timeout=5)
+                fake.shutdown.set()
+                fake.producer.join(timeout=2)
                 for callback in root.tk.call('after', 'info'):
                     root.after_cancel(callback)
                 root.destroy()

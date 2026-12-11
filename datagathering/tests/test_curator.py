@@ -197,12 +197,27 @@ class CuratorGUISmokeTests(unittest.TestCase):
                         "Spatial Windows (Model B · 3.2 m)",
                         "Timed Windows (Model A · 0.64 s)",
                         "Location (GPS Map)",
+                        "Survey & Conditions",
                         "Dataset & Export",
                     ],
                 )
                 self.assertIsNotNone(app.run)
                 self.assertGreater(len(app.spatial_tab.windows), 0)
                 self.assertGreater(len(app.timed_tab.windows), 0)
+
+                # Hazard/class filter isolates potholes cleanly and updates plot; reclassifying the last match must not crash.
+                app.spatial_tab.hazard_filter_var.set("pothole")
+                app.spatial_tab._on_filter_change()
+                self.assertEqual(len(app.spatial_tab.filtered_indices), 1)
+                self.assertEqual(app.spatial_tab.windows[app.spatial_tab.filtered_indices[0]]["label"], "pothole")
+                # Reclassify the only pothole while filtered to pothole -> must clear cleanly without TypeError.
+                app.spatial_tab.class_buttons["speed_bump"].invoke()
+                self.assertIsNone(app.spatial_tab.selected_idx)
+                self.assertIn("No candidate windows", app.spatial_tab.info_var.get())
+                app.spatial_tab.hazard_filter_var.set("All classes")
+                app.spatial_tab._on_filter_change()
+                app.spatial_tab.select_window(0)
+                app.spatial_tab.class_buttons["pothole"].invoke()
 
                 # Nudge, approve, and toggle filtered vs raw in 64x13 extracted preview.
                 old_id = app.spatial_tab.windows[0]["window_id"]
@@ -220,14 +235,61 @@ class CuratorGUISmokeTests(unittest.TestCase):
                 app.spatial_tab.approve_clean_sections()
                 app.spatial_tab.sync_points_to_other()
 
-                # Switch to Timed tab, Location tab, and Export tab.
+                # One-click class button reclassifies the selected window and highlights active class.
+                app.spatial_tab.select_window(0)
+                app.spatial_tab.class_buttons["speed_bump"].invoke()
+                self.assertEqual(app.spatial_tab.windows[0]["label"], "speed_bump")
+                self.assertEqual(str(app.spatial_tab.class_buttons["speed_bump"]["style"]), "Action.TButton")
+                app.spatial_tab.class_buttons["pothole"].invoke()
+                self.assertEqual(app.spatial_tab.windows[0]["label"], "pothole")
+
+                # Switch to Timed tab, Location tab, Survey & Conditions tab, and Export tab.
                 app.tabs.select(1)
                 root.update()
                 app.timed_tab.approve_clean_sections()
                 app.tabs.select(2)
                 root.update()
                 self.assertIn("km/h", app.map_view.detail_text.get())
+
+                # Survey & Conditions tab: click Pothole class row -> drill down -> inline preview -> open in inspector.
                 app.tabs.select(3)
+                root.update()
+                app.target_tree.selection_set("cls:pothole")
+                app._on_target_class_select()
+                self.assertEqual(len(app._survey_windows), 1)
+                self.assertEqual(app._survey_windows[0]["label"], "pothole")
+                self.assertEqual(app._survey_windows[0]["run_name"], "run_001")
+                self.assertIn("run_001", app.survey_ax_imu.get_title(loc="left"))
+
+                # Open in Inspector jumps back to Spatial tab on that exact window.
+                target_wid = app._survey_windows[0]["window_id"]
+                app.open_survey_window_in_inspector()
+                root.update()
+                self.assertEqual(app.tabs.select(), str(app.spatial_tab))
+                self.assertEqual(app.spatial_tab.windows[app.spatial_tab.selected_idx]["window_id"], target_wid)
+
+                # Unreviewed second run (no review.json) must appear when Approved only is unchecked.
+                _build_synthetic_run(runs_dir)  # creates run_002 without review.json
+                app.survey_approved_only.set(False)
+                app.refresh_survey_tab()
+                app.target_tree.selection_set("cls:pothole")
+                app._on_target_class_select()
+                run_names_seen = {w["run_name"] for w in app._survey_windows}
+                self.assertEqual(run_names_seen, {"run_001", "run_002"})
+                app.survey_approved_only.set(True)
+                app.refresh_survey_tab()
+
+                # Excluding the run omits it from drill-down & export; re-including restores it.
+                app.tabs.select(3)
+                root.update()
+                app.exclude_all_runs()
+                self.assertEqual(app.included_run_names(), set())
+                self.assertEqual(len(app._survey_windows), 0)
+                app.include_all_runs()
+                self.assertEqual(app.included_run_names(), {"run_001", "run_002"})
+                self.assertEqual(len(app._survey_windows), 1)
+
+                app.tabs.select(4)
                 root.update()
                 app.export_name_var.set("gui_export")
                 app.run_export()

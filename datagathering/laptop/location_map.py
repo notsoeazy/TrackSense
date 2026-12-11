@@ -176,8 +176,12 @@ class LocationMap(ttk.Frame):
         c = self.canvas
         c.delete('all')
         if not self.center or self.failed:
-            message = ('Map unavailable / offline. GPS and recording continue. Use Retry map.' if self.failed
-                       else 'Waiting for GPS coordinates. Recording does not need a map.')
+            if self.failed and self.position:
+                message = (f"Map tiles offline (no Wi-Fi) · GPS live at {self.position[0]:.6f}, {self.position[1]:.6f}. "
+                           "Confirm IMU + GPS and recording work normally without a map.")
+            else:
+                message = ('Map unavailable / offline. GPS and recording continue. Use Retry map.' if self.failed
+                           else 'Waiting for GPS coordinates. Recording does not need a map.')
             self.status.set(message)
             c.create_text(max(c.winfo_width(), 400)/2, max(c.winfo_height(), 200)/2,
                           text=message, width=460, fill='#536174')

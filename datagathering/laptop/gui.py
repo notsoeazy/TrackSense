@@ -6,9 +6,15 @@ import math
 from pathlib import Path
 import queue
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
-from capture import DEFAULT_OUTPUT, SerialWorker, next_run_number
+from capture import (
+    DEFAULT_OUTPUT,
+    SerialWorker,
+    deduplicate_run_name,
+    next_run_number,
+    next_suggested_run_name,
+)
 from location_map import LocationMap
 
 ANNOTATION_BUTTONS = (
@@ -63,10 +69,17 @@ class RecorderGUI:
         style.configure('TLabelframe.Label', background='#f3f5f8', font=('Segoe UI', 10, 'bold'))
         style.configure('TCheckbutton', background='#f3f5f8', font=('Segoe UI', 10))
         self.port = tk.StringVar()
-        self.name = tk.StringVar(value=f'Run {next_run_number(self.output)}')
+        self.name = tk.StringVar(value=next_suggested_run_name(self.output))
+        self.prompt_run_name = tk.BooleanVar(value=True)
         self.notes, self.condition = tk.StringVar(), tk.StringVar()
         self.condition.trace_add('write', self._on_condition_change)
         self.auto_clear_id = tk.BooleanVar(value=True)
+        self.sync_graph_limits = tk.BooleanVar(value=True)
+        self.graph_fixed_limits = tk.BooleanVar(value=False)
+        self.accel_limit_g = tk.DoubleVar(value=4.0)
+        self.gyro_limit_dps = tk.DoubleVar(value=250.0)
+        self.graph_limits_window = None
+        self.graph_limits_text = tk.StringVar(value='Graph limits: Auto (L=R synced)')
         self.gps_log_paused = tk.BooleanVar(value=False)
         self.attested = tk.BooleanVar()
         self.allow_no_gps = tk.BooleanVar(value=False)
@@ -118,7 +131,19 @@ class RecorderGUI:
         self.tabs.add(self.location_tab, text='Location')
         self.live_tab.columnconfigure(0, weight=1)
         self.live_tab.rowconfigure(2, weight=1)
-        ttk.Label(self.live_tab, textvariable=self.sensor_text).grid(row=0, column=0, sticky='w')
+        live_header = ttk.Frame(self.live_tab)
+        live_header.grid(row=0, column=0, sticky='ew')
+        ttk.Label(live_header, textvariable=self.sensor_text).pack(side='left')
+        self.graph_limits_button = ttk.Button(
+            live_header, text='Graph Limits…', style='Compact.TButton', command=self.show_graph_limits
+        )
+        self.graph_limits_button.pack(side='right')
+        self.sync_limits_check = ttk.Checkbutton(
+            live_header, text='Sync L/R limits', variable=self.sync_graph_limits,
+            command=self._on_graph_limit_change
+        )
+        self.sync_limits_check.pack(side='right', padx=(0, 8))
+        ttk.Label(live_header, textvariable=self.graph_limits_text, style='Muted.TLabel').pack(side='right', padx=(0, 10))
         numeric = ttk.Frame(self.live_tab)
         numeric.grid(row=1, column=0, sticky='ew', pady=(3, 4))
         for i, text in enumerate((self.left_text, self.right_text)):
@@ -141,8 +166,13 @@ class RecorderGUI:
 
         recording_tab.columnconfigure(1, weight=1)
         ttk.Label(recording_tab, text='Run name').grid(row=0, column=0, sticky='w', pady=4)
-        self.name_entry = ttk.Entry(recording_tab, textvariable=self.name)
-        self.name_entry.grid(row=0, column=1, sticky='ew', pady=4)
+        name_row = ttk.Frame(recording_tab)
+        name_row.grid(row=0, column=1, sticky='ew', pady=4)
+        name_row.columnconfigure(0, weight=1)
+        self.name_entry = ttk.Entry(name_row, textvariable=self.name)
+        self.name_entry.grid(row=0, column=0, sticky='ew', padx=(0, 8))
+        self.prompt_name_check = ttk.Checkbutton(name_row, text='Prompt on Start', variable=self.prompt_run_name)
+        self.prompt_name_check.grid(row=0, column=1, sticky='e')
         ttk.Label(recording_tab, text='Notes (optional)').grid(row=1, column=0, sticky='w', padx=(0, 10))
         self.notes_entry = ttk.Entry(recording_tab, textvariable=self.notes)
         self.notes_entry.grid(row=1, column=1, sticky='ew', pady=4)
@@ -218,11 +248,18 @@ class RecorderGUI:
         ttk.Label(extras, textvariable=self.annotation_text, style='Muted.TLabel').pack(side='left', padx=10)
         recording = ttk.Frame(outer)
         recording.grid(row=5, column=0, sticky='ew', pady=(0, 4))
+        ttk.Label(recording, text='Run').pack(side='left', padx=(0, 4))
+        self.quick_name_entry = ttk.Entry(recording, textvariable=self.name, width=16)
+        self.quick_name_entry.pack(side='left', padx=(0, 8))
         self.start_button = ttk.Button(recording, text='Start Run', style='Action.TButton', command=self.start)
         self.start_button.pack(side='left', padx=(0, 8))
         self.stop_button = ttk.Button(recording, text='Stop Run', command=self.stop)
         self.stop_button.pack(side='left', padx=(0, 10))
-        self.quality_label = ttk.Label(recording, textvariable=self.quality_text, wraplength=800)
+        self.quick_apply_baseline_button = ttk.Button(
+            recording, text='Apply previous baseline', command=self.apply_previous_baseline
+        )
+        self.quick_apply_baseline_button.pack(side='right', padx=(8, 0))
+        self.quality_label = ttk.Label(recording, textvariable=self.quality_text, wraplength=520)
         self.quality_label.pack(side='left', fill='x', expand=True)
         log_frame = ttk.LabelFrame(outer, text='Activity · logged means device acknowledgement received', padding=3)
         log_frame.grid(row=6, column=0, sticky='ew')
@@ -315,8 +352,21 @@ class RecorderGUI:
         self.send('confirm', attested=self.attested.get())
 
     def start(self):
+        chosen = self.name.get()
+        if self.prompt_run_name.get():
+            entered = simpledialog.askstring(
+                'Start Run',
+                'Enter run name (Enter to accept suggested name):',
+                initialvalue=chosen,
+                parent=self.root,
+            )
+            if entered is None:
+                return
+            chosen = entered
+        resolved = deduplicate_run_name(self.output, chosen)
+        self.name.set(resolved)
         self.busy = True
-        self.send('start', name=self.name.get(), notes=self.notes.get())
+        self.send('start', name=resolved, notes=self.notes.get())
         self.refresh_state()
 
     def stop(self):
@@ -425,6 +475,8 @@ class RecorderGUI:
         self.enable(self.refresh_button, not alive)
         self.ports.configure(state='disabled' if alive else 'readonly')
         self.enable(self.name_entry, stopped)
+        self.enable(self.quick_name_entry, stopped)
+        self.enable(self.prompt_name_check, stopped)
         self.enable(self.notes_entry, stopped)
         self.enable(self.check, stopped and not state.get('calibrating'))
         self.enable(self.allow_no_gps_check, stopped and not state.get('calibrating'))
@@ -432,8 +484,10 @@ class RecorderGUI:
         self.enable(self.allow_uncalibrated_check, stopped and not state.get('calibrating'))
         self.enable(self.calibrate_button, alive and stopped and state.get('sensors_ready') and
                     self.attested.get() and not state.get('calibrating'))
-        self.enable(self.apply_baseline_button, alive and stopped and state.get('device_ready') and
-                    state.get('has_previous_baseline') and not state.get('calibrating'))
+        can_apply = bool(alive and stopped and state.get('device_ready') and
+                         state.get('has_previous_baseline') and not state.get('calibrating'))
+        self.enable(self.apply_baseline_button, can_apply)
+        self.enable(self.quick_apply_baseline_button, can_apply)
         confirm_label = ('Confirm IMU + GPS'
                          if (not self.allow_no_gps.get() or state.get('gps_stationary_ready'))
                          else 'Confirm IMU (no GPS)')
@@ -551,7 +605,7 @@ class RecorderGUI:
 
     def adapt_layout(self):
         compact = self.root.winfo_height() < 800
-        self.quality_label.configure(wraplength=max(400, self.root.winfo_width()-310))
+        self.quality_label.configure(wraplength=max(260, self.root.winfo_width()-560))
         if compact:
             self.log_text.pack_forget()
             self.log_scrollbar.pack_forget()
@@ -684,6 +738,84 @@ class RecorderGUI:
                 trace.append((stamp, values if flag == 1 else None))
         self.render_graphs()
 
+    def _on_graph_limit_change(self):
+        if self.graph_fixed_limits.get():
+            acc = max(0.5, float(self.accel_limit_g.get()))
+            gyr = max(10.0, float(self.gyro_limit_dps.get()))
+            self.graph_limits_text.set(f'Graph limits: Fixed ±{acc:g} g / ±{gyr:g} °/s (L=R)')
+        else:
+            mode = 'L=R synced' if self.sync_graph_limits.get() else 'Independent'
+            self.graph_limits_text.set(f'Graph limits: Auto ({mode})')
+        self.render_graphs()
+
+    def show_graph_limits(self):
+        if self.graph_limits_window and self.graph_limits_window.winfo_exists():
+            self.graph_limits_window.lift()
+            return
+        win = self.graph_limits_window = tk.Toplevel(self.root)
+        win.title('Live Graph Y-Axis Limits')
+        win.resizable(False, False)
+        win.transient(self.root)
+        body = ttk.Frame(win, padding=12)
+        body.pack(fill='both', expand=True)
+
+        mode_var = tk.StringVar(value='fixed' if self.graph_fixed_limits.get() else 'auto')
+        acc_var = tk.StringVar(value=f'{self.accel_limit_g.get():g}')
+        gyr_var = tk.StringVar(value=f'{self.gyro_limit_dps.get():g}')
+        sync_var = tk.BooleanVar(value=self.sync_graph_limits.get())
+
+        ttk.Radiobutton(body, text='Auto scale', variable=mode_var, value='auto').grid(row=0, column=0, columnspan=2, sticky='w')
+        ttk.Checkbutton(body, text='Keep Left and Right on identical Y-axis limits', variable=sync_var).grid(
+            row=1, column=0, columnspan=2, sticky='w', padx=(18, 0), pady=(2, 8)
+        )
+        ttk.Radiobutton(body, text='Fixed symmetric limits (same for Left & Right):', variable=mode_var, value='fixed').grid(
+            row=2, column=0, columnspan=2, sticky='w', pady=(0, 4)
+        )
+        ttk.Label(body, text='Accel ± (g):').grid(row=3, column=0, sticky='w', padx=(18, 6), pady=3)
+        acc_combo = ttk.Combobox(body, textvariable=acc_var, values=('2', '4', '8', '16', '30'), width=10)
+        acc_combo.grid(row=3, column=1, sticky='w', pady=3)
+        ttk.Label(body, text='Gyro ± (°/s):').grid(row=4, column=0, sticky='w', padx=(18, 6), pady=3)
+        gyr_combo = ttk.Combobox(body, textvariable=gyr_var, values=('50', '100', '250', '500', '1000', '2000'), width=10)
+        gyr_combo.grid(row=4, column=1, sticky='w', pady=3)
+
+        def apply_limits():
+            self.sync_graph_limits.set(sync_var.get())
+            if mode_var.get() == 'fixed':
+                try:
+                    acc = float(acc_var.get())
+                    gyr = float(gyr_var.get())
+                    if acc <= 0 or gyr <= 0:
+                        raise ValueError
+                except ValueError:
+                    messagebox.showwarning('Invalid limits', 'Enter positive numbers for Accel (g) and Gyro (°/s).', parent=win)
+                    return
+                self.accel_limit_g.set(acc)
+                self.gyro_limit_dps.set(gyr)
+                self.graph_fixed_limits.set(True)
+            else:
+                self.graph_fixed_limits.set(False)
+            self._on_graph_limit_change()
+            win.destroy()
+
+        btns = ttk.Frame(body)
+        btns.grid(row=5, column=0, columnspan=2, sticky='e', pady=(10, 0))
+        ttk.Button(btns, text='Cancel', command=win.destroy).pack(side='right')
+        ttk.Button(btns, text='Apply', style='Action.TButton', command=apply_limits).pack(side='right', padx=(0, 6))
+
+    def _graph_y_bounds(self, i):
+        offset = 0 if i < 2 else 3
+        if self.graph_fixed_limits.get():
+            limit = max(0.5, float(self.accel_limit_g.get())) if offset == 0 else max(10.0, float(self.gyro_limit_dps.get()))
+            return -limit, limit
+        if self.sync_graph_limits.get():
+            traces = self.traces
+        else:
+            traces = (self.traces[i % 2],)
+        readings = [v for tr in traces for _, values in tr if values for v in values[offset:offset+3]]
+        lo, hi = min([0.]+readings), max([1. if offset == 0 else .1]+readings)
+        margin = max((hi-lo)*.1, .05)
+        return lo-margin, hi+margin
+
     def render_graphs(self):
         if not self.preview_visible:
             return
@@ -697,10 +829,7 @@ class RecorderGUI:
             canvas.delete('all')
             width, height = max(canvas.winfo_width(), 100), max(canvas.winfo_height(), 60)
             left, top, pw, ph = 48, 17, max(width-60, 20), max(height-37, 15)
-            readings = [v for _, values in trace if values for v in values[offset:offset+3]]
-            lo, hi = min([0.]+readings), max([1. if offset == 0 else .1]+readings)
-            margin = max((hi-lo)*.1, .05)
-            lo, hi = lo-margin, hi+margin
+            lo, hi = self._graph_y_bounds(i)
             for fraction in (0., .5, 1.):
                 y = top+fraction*ph
                 canvas.create_line(left, y, left+pw, y, fill='#e5eaf1')
@@ -718,7 +847,8 @@ class RecorderGUI:
                                          max(range(len(bucket)), key=lambda k: bucket[k][1])})
                         for k in chosen:
                             x, value = bucket[k]
-                            segment.extend((left+x, top+(hi-value)/(hi-lo)*ph))
+                            clamped = max(lo, min(hi, value))
+                            segment.extend((left+x, top+(hi-clamped)/(hi-lo)*ph))
                         bucket.clear()
                 def flush_segment():
                     flush_bucket()
@@ -851,7 +981,7 @@ class RecorderGUI:
             q = value['quality']
             self.status_text.set(f"Saved {value['status']}: {value['path']}")
             self.log(f"Saved {value['status']}: {q['sample_rows']} rows → {value['path']} · {value.get('reason', '')}")
-            self.name.set(f'Run {next_run_number(self.output)}')
+            self.name.set(next_suggested_run_name(self.output, value.get('name')))
             if value.get('status') == 'complete':
                 self.condition.set('')
             if not self.closing:

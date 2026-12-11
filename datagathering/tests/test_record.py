@@ -545,6 +545,23 @@ class RelaxedRecordingTests(unittest.TestCase):
             self.assertFalse(model.allow_uncalibrated)
             self.assertTrue(model.allow_partial_imu)
 
+    def test_smart_run_name_auto_increment_and_deduplication(self):
+        from capture import deduplicate_run_name, next_suggested_run_name
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(next_suggested_run_name(root), 'Run 1')
+            self.assertEqual(next_suggested_run_name(root, 'adnu'), 'adnu-1')
+            self.assertEqual(next_suggested_run_name(root, 'adnu-1'), 'adnu-2')
+            self.assertEqual(next_suggested_run_name(root, 'Run 1'), 'Run 2')
+            # Create existing runs named "adnu" and "adnu-1" on disk.
+            for idx, rname in ((1, 'adnu'), (2, 'adnu-1')):
+                rdir = root / f'run_{idx:03d}'
+                rdir.mkdir()
+                (rdir / 'run.json').write_text(json.dumps({'name': rname}))
+            self.assertEqual(next_suggested_run_name(root), 'adnu-2')
+            self.assertEqual(deduplicate_run_name(root, 'adnu'), 'adnu-2')
+            self.assertEqual(deduplicate_run_name(root, 'newroute'), 'newroute')
+
 
 if __name__ == '__main__':
     unittest.main()
