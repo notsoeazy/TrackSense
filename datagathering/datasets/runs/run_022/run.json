@@ -1,0 +1,281 @@
+{
+  "schema": 3,
+  "run_id": "a4b80bedfa46492198f85e4613f60923",
+  "name": "deca-9",
+  "notes": "",
+  "status": "complete",
+  "started_host_utc": "2026-12-11T06:19:54.656800+00:00",
+  "device": {
+    "schema": 2,
+    "firmware": "tracksense-capture-2",
+    "boot_id": "870139ef",
+    "sensors_ready": true,
+    "gnss_mode": "preconfigured-receive-only",
+    "imu_mode": "independent-fifo",
+    "poll_hz": 375,
+    "i2c_hz": 400000,
+    "gnss_baud": 38400,
+    "left_address": 104,
+    "right_address": 104,
+    "gnss_target_hz": 5,
+    "accel_lsb_per_g": 1024,
+    "gyro_lsb_per_dps": 16.4,
+    "accel_odr_hz": 375.0,
+    "gyro_odr_hz": 375.0,
+    "rate_divider": 2,
+    "dlpf_preset": 3,
+    "accel_dlpf_hz": 50.4,
+    "gyro_dlpf_hz": 51.2
+  },
+  "calibration": {
+    "method": "stationary-gravity-tilt-v1",
+    "duration_s": 20.000001,
+    "sample_count": 7577,
+    "start_device_us": 199413570,
+    "end_device_us": 219414997,
+    "limits": {
+      "accel_std_g": 0.02,
+      "gyro_std_dps": 0.5,
+      "gyro_bias_dps": 5.0,
+      "gravity_min_g": 0.9,
+      "gravity_max_g": 1.1,
+      "minimum_coverage": 0.95
+    },
+    "calibrated_sides": [
+      "left",
+      "right"
+    ],
+    "heading_reference": "physical forward-axis alignment; yaw not measured",
+    "left": {
+      "sample_count": 7553,
+      "accel_mean_g": [
+        0.03710252238349,
+        0.08139964562922018,
+        0.9965559783777969
+      ],
+      "accel_std_g": [
+        0.007575967799050515,
+        0.005039268046142834,
+        0.015936512541542165
+      ],
+      "gyro_bias_dps": [
+        -1.4650453865852047,
+        -1.2274156933281237,
+        -0.6195729043216555
+      ],
+      "gyro_std_dps": [
+        0.1448119012703588,
+        0.13394360028251787,
+        0.14010142760019248
+      ],
+      "rotation_sensor_to_level": [
+        [
+          0.999311096337556,
+          -0.0015113935763182834,
+          -0.03708164540698404
+        ],
+        [
+          -0.0015113935763182834,
+          0.9966841364517758,
+          -0.08135384339313957
+        ],
+        [
+          0.03708164540698404,
+          0.08135384339313957,
+          0.9959952327893318
+        ]
+      ],
+      "accel_bias_applied": false
+    },
+    "right": {
+      "sample_count": 7577,
+      "accel_mean_g": [
+        0.04934379433647882,
+        -0.17570675440477762,
+        0.986988403433087
+      ],
+      "accel_std_g": [
+        0.005403219425698131,
+        0.005174735206867439,
+        0.00672120794244844
+      ],
+      "gyro_bias_dps": [
+        -0.9287976771809424,
+        0.5865633158113289,
+        -1.0929256382441086
+      ],
+      "gyro_std_dps": [
+        0.1384140324393202,
+        0.14632180920520071,
+        0.144020636237023
+      ],
+      "rotation_sensor_to_level": [
+        [
+          0.9987814457341141,
+          0.004339111290568543,
+          -0.04916091710374152
+        ],
+        [
+          0.004339111290568543,
+          0.9845489960365028,
+          0.17505555265892722
+        ],
+        [
+          0.04916091710374152,
+          -0.17505555265892722,
+          0.9833304417706169
+        ]
+      ],
+      "accel_bias_applied": false
+    },
+    "captured_host_utc": "2026-12-11T05:31:31.837054+00:00",
+    "confirmed_by_operator": true,
+    "confirmed_host_utc": "2026-12-11T05:31:36.745243+00:00",
+    "gps_confirmed": true,
+    "gps_at_confirmation": {
+      "utc": "2026-12-11T05:31:37.600000+00:00",
+      "valid": 1,
+      "lat": 13.642516333333333,
+      "lon": 123.20266716666667,
+      "speed": 0.061116000000000004,
+      "id": 1089,
+      "device_us": 224335731
+    },
+    "gps_confirmation_observations": [
+      {
+        "utc": "2026-12-11T05:31:36.800000+00:00",
+        "valid": 1,
+        "lat": 13.642515666666666,
+        "lon": 123.20266716666667,
+        "speed": 0.116676,
+        "id": 1085,
+        "device_us": 223535748
+      },
+      {
+        "utc": "2026-12-11T05:31:37+00:00",
+        "valid": 1,
+        "lat": 13.642515666666666,
+        "lon": 123.20266716666667,
+        "speed": 0.059264000000000004,
+        "id": 1086,
+        "device_us": 223737662
+      },
+      {
+        "utc": "2026-12-11T05:31:37.200000+00:00",
+        "valid": 1,
+        "lat": 13.642516,
+        "lon": 123.20266716666667,
+        "speed": 0.016668,
+        "id": 1087,
+        "device_us": 223938143
+      },
+      {
+        "utc": "2026-12-11T05:31:37.400000+00:00",
+        "valid": 1,
+        "lat": 13.642516166666667,
+        "lon": 123.20266716666667,
+        "speed": 0.09260000000000002,
+        "id": 1088,
+        "device_us": 224137718
+      },
+      {
+        "utc": "2026-12-11T05:31:37.600000+00:00",
+        "valid": 1,
+        "lat": 13.642516333333333,
+        "lon": 123.20266716666667,
+        "speed": 0.061116000000000004,
+        "id": 1089,
+        "device_us": 224335731
+      }
+    ],
+    "gps_readiness_limits": {
+      "max_age_s": 1.0,
+      "stationary_speed_kmh": 2.0,
+      "minimum_consecutive_fixes": 5
+    },
+    "operator_attestation": "Level ground, fixed mounts and physically aligned forward axes",
+    "reused_from_previous": true,
+    "reused_host_utc": "2026-12-11T06:17:50.191462+00:00",
+    "original_captured_host_utc": "2026-12-11T05:31:31.837054+00:00",
+    "original_boot_id": "3e144ff5",
+    "reused_source": "last_baseline.json"
+  },
+  "capture_options": {
+    "allow_no_gps": false,
+    "allow_partial_imu": false,
+    "allow_uncalibrated": false
+  },
+  "active_imus_at_start": [
+    "left",
+    "right"
+  ],
+  "gps_ready_at_start": true,
+  "calibrated_at_start": true,
+  "baseline_reused": true,
+  "gps_association": "latest RMC reception at or before left_us; max age 1 s",
+  "gps_start": {
+    "gps_observation_id": 8160,
+    "gps_device_rx_us": 1635292116,
+    "gps_utc": "2026-12-11T06:19:54.400000+00:00",
+    "gps_valid": 1,
+    "gps_age_ms": 95.454,
+    "latitude": 13.6432155,
+    "longitude": 123.20134666666667,
+    "speed_kmh": 11.839836
+  },
+  "gps_end": {
+    "gps_observation_id": 8796,
+    "gps_device_rx_us": 1762495114,
+    "gps_utc": "2026-12-11T06:22:01.600000+00:00",
+    "gps_valid": 1,
+    "gps_age_ms": 127.453,
+    "latitude": 13.643156,
+    "longitude": 123.203788,
+    "speed_kmh": 11.112
+  },
+  "requires_label_review": true,
+  "software_sha256": {
+    "telemetry.py": "7c6d1e4106d7202a54084ace32c4944573d95cf32c7e9c36faab76f7a7297b18",
+    "record.py": "8c0ea591dab60b72bce33c6b4acc12277ab1a595426dd12f2f04f4051c97c4bd",
+    "calibration.py": "2cc6ebdc161a7e8c04c66741f6cfa55cc9d68fafe31c305682149831e678ee85",
+    "capture.py": "1b99aac10342808413bd19df36689ddc3c1c7222691edbf72c767e8f72028856",
+    "location_map.py": "8caadfb15534df99ca02faf56d9c7d14ebc95ba8e16c53536025b39172e2db7e",
+    "gui.py": "fec6737d02f6807240fe0972bd41441b435edbef31bbd2f1e5d0cc722141701b"
+  },
+  "quality": {
+    "left_samples": 48039,
+    "left_observed_hz": 377.55335507258275,
+    "left_max_fifo_bytes": 24,
+    "right_samples": 48193,
+    "right_observed_hz": 378.7637138860466,
+    "right_max_fifo_bytes": 24,
+    "sample_rows": 48193,
+    "duration_s": 127.234997,
+    "observed_row_hz": 378.7637138860466,
+    "sequence_gaps": 0,
+    "rows_with_bus_error": 0,
+    "near_rail_rows": 0,
+    "rejected_records": 0,
+    "gps_observations": 641,
+    "valid_gps_observations": 641,
+    "observed_gps_hz": 4.999826099798467,
+    "sample_gps_coverage": 1.0,
+    "queue_drops_during_run": 0,
+    "acquisition_faults_during_run": 0
+  },
+  "last_sample_device_us": 1762623988,
+  "active_section_checkpoint": null,
+  "open_section_at_end": null,
+  "reason": "Operator stopped",
+  "ended_host_utc": "2026-12-11T06:22:01.886485+00:00",
+  "unacknowledged_markers": {},
+  "sha256": {
+    "recording.csv": "ceb9021573adfb80ab7ae5e710a6db6f9d01ba406f014f68f50c4357cf430c37",
+    "annotations.csv": "c8a88e2f24c25eecedd483653c76051e60d14e61cee7e5583eb03d176608d1b2",
+    "raw/gnss.csv": "d31401b2d345e7596532b9698af7a11f8fcb75ed53d09f0c468820eb4d6bc9cb",
+    "raw/serial.bin": "445f3ee6151f465cb2958da7aaf75f10ce9d33ce9fade31cc61637cc2df676af",
+    "raw/nmea.log": "16ccfa8e478fa70df0964c595f20514f9ab14c7725b0eda7029117759dcb4003",
+    "raw/diagnostics.jsonl": "9ae3cc8da8475d932eb8224a5676c7bde2fdb195ecb26f2915f889bf8c0f894a",
+    "raw/calibration.csv": "90abd532f650307c49a7a03db446bb43f99335c3a9cad16ae9fffffceac618be"
+  }
+}
